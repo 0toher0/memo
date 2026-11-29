@@ -22,6 +22,7 @@ from ._render import (
     table_to_html,
     table_to_rows,
     table_to_tsv,
+    table_to_ai_text,
     table_to_xlsx_bytes,
 )
 
@@ -94,9 +95,10 @@ def table_view(payload: Dict[str, Any], key: str, caption: str = "", block: Opti
         args["copy_src"] = _static_url(payload.get("raw_file")) or _cached_file(
             block, "copy.html", lambda: table_to_copy_html(payload))
         args["tsv_src"] = _cached_file(block, "tsv.txt", lambda: table_to_tsv(payload))
+        args["ai_src"] = _cached_file(block, "ai.txt", lambda: table_to_ai_text(payload))
     else:
         args.update(html=table_to_html(payload, wrap=False), copy_html=table_to_copy_html(payload),
-                    tsv=table_to_tsv(payload))
+                    tsv=table_to_tsv(payload), ai=table_to_ai_text(payload))
     _get_table_component()(key=key, default=None, **args)
 
 

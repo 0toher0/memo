@@ -549,3 +549,167 @@ def memo_to_markdown(title: str, body_text: str, blocks: List[Dict[str, Any]]) -
             lines.append(b["payload"].get("text", ""))
             lines.append("")
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# AI·메모장용 텍스트 — 칸 색(막대)과 선·화살표(도형)를 글로 풀어 쓴다
+# --------------------------------------------------------------------------- #
+_NAMED = {"white": (255, 255, 255), "black": (0, 0, 0), "red": (255, 0, 0), "yellow": (255, 255, 0),
+          "blue": (0, 0, 255), "green": (0, 128, 0), "silver": (192, 192, 192), "gray": (128, 128, 128)}
+
+
+def _rgb(color: Any) -> Optional[tuple]:
+    s = str(color or "").strip().lower()
+    if not s or s in ("transparent", "none", "inherit", "windowtext", "auto"):
+        return None
+    m = re.match(r"#([0-9a-f]{6})$", s) or re.match(r"#([0-9a-f]{3})$", s)
+    if m:
+        h = m.group(1)
+        if len(h) == 3:
+            h = "".join(ch * 2 for ch in h)
+        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+    m = re.match(r"rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s/]+([\d.]+))?", s)
+    if m:
+        if m.group(4) is not None and float(m.group(4)) == 0:
+            return None
+        return tuple(int(m.group(i)) for i in (1, 2, 3))
+    return _NAMED.get(s)
+
+
+def _color_name(rgb: tuple) -> str:
+    import colorsys
+
+    r, g, b = (v / 255 for v in rgb)
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    if s < 0.18 or l > 0.93 or l < 0.08:
+        name = "검정" if l < 0.2 else "흰색" if l > 0.93 else "진회색" if l < 0.45 else "회색" if l < 0.75 else "연회색"
+    else:
+        d = h * 360
+        name = ("빨강" if d < 15 or d >= 340 else "주황" if d < 40 else "노랑" if d < 65 else "연두" if d < 90
+                else "초록" if d < 160 else "청록" if d < 195 else "하늘" if d < 215 else "파랑" if d < 250
+                else "보라" if d < 290 else "분홍")
+        if l > 0.75:
+            name = "연" + name if not name.startswith("연") else name
+        elif l < 0.3:
+            name = "진" + name
+    return f"{name}(#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X})"
+
+
+def _col_letter(c: int) -> str:
+    s = ""
+    c += 1
+    while c:
+        c, rem = divmod(c - 1, 26)
+        s = chr(65 + rem) + s
+    return s
+
+
+def table_to_ai_text(payload: Dict[str, Any]) -> str:
+    """
+    글자만 받는 곳(AI 채팅·메모장·카톡)에 붙여도 공정표가 읽히도록,
+    칸 색으로 그린 막대와 선·화살표 도형을 '어느 행, 어느 날짜(열)부터 어디까지'로 풀어 쓴 텍스트.
+    """
+    grid = payload.get("grid") or []
+    if not grid:
+        return table_to_tsv(payload)
+    plain = table_to_rows(payload)
+    full = table_to_rows(payload, fill_merged=True)
+    nrows, ncols = len(full), max((len(r) for r in full), default=0)
+
+    # 칸마다 그 칸을 덮는 셀(병합 포함)의 배경색
+    bg: List[List[Optional[tuple]]] = [[None] * ncols for _ in range(nrows)]
+    for r, row in enumerate(grid):
+        for c, cell in enumerate(row):
+            if cell is None:
+                continue
+            rgb = _rgb(cell.get("bg"))
+            if rgb is None or min(rgb) >= 250:
+                continue
+            for i in range(int(cell.get("rs", 1) or 1)):
+                for j in range(int(cell.get("cs", 1) or 1)):
+                    if r + i < nrows and c + j < ncols:
+                        bg[r + i][c + j] = rgb
+
+    # 머리행: 위쪽 15행 중 칸이 대부분 차 있는 행(연·월·일·D-day 줄)
+    def filled(r: int) -> int:
+        return sum(1 for v in full[r] if v.strip())
+
+    hdr = [r for r in range(min(15, nrows)) if ncols and filled(r) >= 0.6 * ncols]
+    # 날짜 열 시작: 머리행 중 글자가 가장 많은 줄(대개 '일' 줄)에서 처음 값이 나오는 열
+    c0 = 0
+    if hdr:
+        cnt = {r: sum(1 for v in plain[r] if v.strip()) for r in hdr}
+        best = max(cnt.values())
+        # 제목칸(공종·작업명 등)이 함께 든 첫 머리행보다, 날짜만 든 아래쪽 머리행이 기준으로 맞다
+        day = max(r for r in hdr if cnt[r] >= 0.9 * best)
+        c0 = next((c for c, v in enumerate(plain[day]) if v.strip()), 0)
+    body0 = (max(hdr) + 1) if hdr else 0
+
+    def col_label(c: int) -> str:
+        parts: List[str] = []
+        for r in hdr:
+            v = full[r][c].strip() if c < len(full[r]) else ""
+            if v and set(v) != {"#"} and v not in parts:  # '##'(칸이 좁아 엑셀이 못 보여준 값)은 뺀다
+                parts.append(v)
+        return _col_letter(c) + ("(" + " ".join(parts) + ")" if parts else "")
+
+    def row_label(r: int) -> str:
+        parts: List[str] = []
+        for c in range(min(c0, ncols)):
+            v = full[r][c].strip()
+            if v and v not in parts:
+                parts.append(v)
+        return f"{r + 1}행" + (" " + " / ".join(parts) if parts else "")
+
+    # 주말·공휴일처럼 열 전체를 칠한 색은 막대가 아니다
+    col_bg = set()
+    nbody = max(1, nrows - body0)
+    for c in range(c0, ncols):
+        cnt: Dict[tuple, int] = {}
+        for r in range(body0, nrows):
+            if bg[r][c]:
+                cnt[bg[r][c]] = cnt.get(bg[r][c], 0) + 1
+        for rgb, n in cnt.items():
+            if n >= 0.6 * nbody:
+                col_bg.add((c, rgb))
+
+    bars: List[str] = []
+    span = max(1, ncols - c0)
+    for r in range(body0, nrows):
+        c = c0
+        while c < ncols:
+            rgb = bg[r][c]
+            if not rgb or (c, rgb) in col_bg:
+                c += 1
+                continue
+            e = c
+            while e + 1 < ncols and bg[r][e + 1] == rgb:
+                e += 1
+            if e - c + 1 < 0.9 * span:  # 행 전체를 칠한 것(구분 줄)은 막대가 아니다
+                words = [plain[r][k].strip() for k in range(c, e + 1) if plain[r][k].strip()]
+                txt = (" | 글자: " + " ".join(words)) if words else ""
+                bars.append(f"- {row_label(r)} | {_color_name(rgb)} 막대 {col_label(c)} ~ {col_label(e)} "
+                            f"({e - c + 1}칸){txt}")
+            c = e + 1
+
+    lines: List[str] = []
+    for i, v in enumerate(payload.get("vml") or payload.get("shapes") or []):
+        x, y, w, h = (_num(v.get(k)) for k in ("x", "y", "w", "h"))
+        a, b = _cell_at(payload, x + 1, y + 1), _cell_at(payload, x + max(w - 1, 0), y + max(h - 1, 0))
+        if not a or not b:
+            continue
+        kind = ("가로선" if a[0] == b[0] or h <= 6 else "세로선" if a[1] == b[1] or w <= 6
+                else "대각선·꺾은선(상자 범위)")
+        where = (f"{a[0] + 1}행 {col_label(a[1])}" if a == b else
+                 f"{a[0] + 1}행 {col_label(a[1])} → {b[0] + 1}행 {col_label(b[1])}")
+        lines.append(f"- 도형{i + 1}: {kind} {where}  ({row_label(a[0])})")
+
+    out = [f"[엑셀 표 {nrows}행 × {ncols}열]",
+           "※ 아래 '막대'는 엑셀에서 칸 색으로 칠한 공정 막대, '선·화살표'는 엑셀 도형입니다. "
+           "열 이름 괄호 안은 그 열의 머리행 값(연·월·일·D-day 등)입니다."]
+    if bars:
+        out += ["", f"[막대 {len(bars)}개]"] + bars
+    if lines:
+        out += ["", f"[선·화살표 {len(lines)}개] (방향 표시는 없음 — 시작·끝 칸만)"] + lines
+    out += ["", "[표 본문 — 탭 구분]", table_to_tsv(payload)]
+    return "\n".join(out)

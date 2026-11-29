@@ -42,6 +42,7 @@
   <div id="bar">
     <button class="btn" id="b-excel" title="다른 엑셀 파일에 Ctrl+V 하면 서식·도형(화살표 등) 그대로 들어갑니다">📋 엑셀로 복사 (서식·도형 유지)</button>
     <button class="btn" id="b-tsv" title="메모장·TBM 양식 등에 붙여넣을 때">📄 텍스트(탭 구분)로 복사</button>
+    <button class="btn" id="b-ai" title="AI 채팅·메모장·카톡처럼 글자만 받는 곳에 — 칸 색 막대와 선·화살표를 '몇 행, 어느 날짜부터 어디까지'로 풀어 씁니다">🤖 AI용 텍스트 (막대·선 포함)</button>
     <span id="msg"></span>
   </div>
   <div id="wrap"></div>
@@ -57,6 +58,7 @@
   var stage = document.getElementById("stage");
   var bExcel = document.getElementById("b-excel");
   var bTsv = document.getElementById("b-tsv");
+  var bAi = document.getElementById("b-ai");
 
   // 큰 표·그림은 Python이 파일 주소(app/static/...)만 넘겨준다 → 처음 한 번만 내려받는다
   var BASE = (function () {
@@ -114,6 +116,7 @@
     if (a.mode && a.mode !== mode) mode = a.mode;
     bExcel.textContent = mode === "picture" ? "🖼️ 그림으로 복사 (원본 모습 그대로)" : "📋 엑셀로 복사 (서식·도형 유지)";
     bTsv.style.display = mode === "picture" ? "none" : "";
+    bAi.style.display = mode === "picture" ? "none" : "";
 
     var key = a.img_src ? "img:" + a.img_src : a.html_src ? "src:" + a.html_src : "inline:" + (a.html || "").length + ":" + (a.html || "").slice(0, 200);
     if (key !== shownKey) {
@@ -180,7 +183,12 @@
     }
     var tsv = typeof a.tsv === "string" ? a.tsv : ready(a.tsv_src);
     if (tsv === null) return null;
+    // 글자만 받는 곳에 붙일 때 쓰이는 텍스트 — 막대·선을 글로 풀어 쓴 판(있으면)
+    var ai = typeof a.ai === "string" ? a.ai : (a.ai_src ? ready(a.ai_src) : tsv);
+    if (ai === null) return null;
+    if (textOnly === "ai") return [null, ai || tsv];
     if (textOnly) return [null, tsv];
+    tsv = ai || tsv;
     var html = a.copy_html || (a.copy_src ? ready(a.copy_src) : null);
     if (html === null) return null;
     return [html || ('<html><body>' + wrap.innerHTML + '</body></html>'), tsv];
@@ -191,6 +199,7 @@
     else {
       if (a.copy_src) jobs.push(load(a.copy_src));
       if (a.tsv_src) jobs.push(load(a.tsv_src));
+      if (a.ai_src) jobs.push(load(a.ai_src));
     }
     return Promise.all(jobs);
   }
@@ -213,12 +222,13 @@
   }
 
   // 버튼에 마우스를 올리면 미리 받아둔다 → 누르는 즉시 복사
-  [bExcel, bTsv].forEach(function (b) {
+  [bExcel, bTsv, bAi].forEach(function (b) {
     b.addEventListener("pointerenter", function () { prefetch().catch(function () {}); });
     b.addEventListener("focus", function () { prefetch().catch(function () {}); });
   });
   bExcel.addEventListener("click", function () { doCopy(false); });
   bTsv.addEventListener("click", function () { doCopy(true); });
+  bAi.addEventListener("click", function () { doCopy("ai"); });
 
   setTimeout(setHeight, 80);
   window.addEventListener("resize", setHeight);

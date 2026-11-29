@@ -3,3 +3,4 @@ memo_data/
 __pycache__/
 *.pyc
 static/memo_files/
+.streamlit/secrets.toml

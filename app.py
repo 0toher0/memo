@@ -16,6 +16,33 @@ st.set_page_config(page_title="나의 메모장", layout="wide")
 memo_attach.configure(db_path="memo_data/attachments.db", files_dir="static/memo_files")
 
 
+# --- 접속 비밀번호 ---
+# 값은 코드에 두지 않는다(공개 저장소). Streamlit Cloud: 앱 Settings → Secrets 에 APP_PASSWORD = "..."
+# 로컬: .streamlit/secrets.toml (gitignore)
+def require_password():
+    if st.session_state.get("authed"):
+        return
+    try:
+        expected = str(st.secrets["APP_PASSWORD"])
+    except Exception:
+        st.error("비밀번호가 설정되지 않았습니다. 앱 Settings → Secrets 에 APP_PASSWORD 를 넣어 주세요.")
+        st.stop()
+    st.title("🔒 나의 메모장")
+    with st.form("login"):
+        pw = st.text_input("비밀번호", type="password")
+        ok = st.form_submit_button("들어가기")
+    if ok:
+        import hmac
+        if hmac.compare_digest(pw.strip(), expected):
+            st.session_state.authed = True
+            st.rerun()
+        st.error("비밀번호가 맞지 않습니다.")
+    st.stop()
+
+
+require_password()
+
+
 # --- 파일 저장/불러오기 함수 ---
 def load_memos():
     if DATA_FILE.exists():
