@@ -231,7 +231,9 @@ def table_to_copy_html(payload: Dict[str, Any]) -> str:
     1) 엑셀 원본 HTML이 있으면 그대로 — 엑셀이 서식·도형(화살표 등)을 원래 도형으로 되살린다.
     2) 없으면(값을 편집했거나 엑셀이 아닌 곳에서 온 표) 서식 표 + 도형은 그림으로 원래 칸에 넣는다.
     """
-    raw = payload.get("raw")
+    from ._store import read_raw
+
+    raw = read_raw(payload)
     if raw:
         return raw
     if has_shapes(payload):
@@ -246,11 +248,43 @@ def table_to_copy_html(payload: Dict[str, Any]) -> str:
             'xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">'
             f"<body>{body}</body></html>"
         )
-    body = table_to_html(payload, wrap=False)
+    body = _table_to_html(payload, wrap=False)
     return f"<html><body>{body}</body></html>"
 
 
+_CELL_STYLE_RE = re.compile(r'<(td|th)([^>]*?) style="([^"]*)"')
+
+
+def compact_styles(html: str) -> str:
+    """
+    칸마다 반복되는 style="..."을 공통 CSS 클래스로 묶는다.
+    600행×150열 공정표는 같은 서식이 수만 번 반복돼서, 이렇게 하면 화면용 HTML이 몇 분의 1로 준다.
+    (엑셀로 복사하는 HTML에는 쓰지 않는다 — 엑셀은 칸마다 적힌 서식이 가장 확실하다)
+    """
+    classes: Dict[str, str] = {}
+
+    def sub(m: "re.Match[str]") -> str:
+        style = m.group(3)
+        name = classes.get(style)
+        if name is None:
+            name = classes[style] = f"z{len(classes):x}"
+        return f'<{m.group(1)}{m.group(2)} class="{name}"'
+
+    out = _CELL_STYLE_RE.sub(sub, html)
+    if not classes:
+        return html
+    rules = "".join(
+        ".ma-table ." + name + "{" + ";".join(f"{d.strip()} !important" for d in style.split(";") if d.strip()) + "}"
+        for style, name in classes.items()
+    )
+    return f"<style>{rules}</style>{out}"
+
+
 def table_to_html(payload: Dict[str, Any], caption: str = "", wrap: bool = True) -> str:
+    return compact_styles(_table_to_html(payload, caption, wrap))
+
+
+def _table_to_html(payload: Dict[str, Any], caption: str = "", wrap: bool = True) -> str:
     grid = payload.get("grid") or []
     widths = payload.get("widths") or []
     parts: List[str] = ['<div class="ma-wrap">'] if wrap else []
@@ -364,6 +398,7 @@ def apply_values(payload: Dict[str, Any], rows: List[List[str]]) -> Dict[str, An
     payload["grid"] = grid
     # 값을 바꿨으니 엑셀 원본 HTML은 더 이상 맞지 않는다 → 이후 복사는 서식 표 + 도형 그림으로
     payload.pop("raw", None)
+    payload.pop("raw_file", None)
     return payload
 
 
@@ -379,6 +414,12 @@ def table_to_csv_bytes(payload: Dict[str, Any]) -> bytes:
 
 def table_to_xlsx_bytes(payload: Dict[str, Any]) -> Optional[bytes]:
     """서식(배경색/굵기/병합/열너비)까지 살려 xlsx로. openpyxl 없으면 None."""
+    from ._store import read_raw
+    from ._xlsx import build_xlsx
+
+    if payload.get("xw"):
+        # 엑셀에서 붙여넣은 표: 원래 열 너비·행 높이·도형까지 담는다
+        return build_xlsx(payload, read_raw(payload))
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Alignment, Font, PatternFill

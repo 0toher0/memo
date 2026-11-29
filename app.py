@@ -11,7 +11,9 @@ MAX_CHARS = 500_000  # 메모 본문 최대 글자 수 (50만 자)
 st.set_page_config(page_title="나의 메모장", layout="wide")
 
 # ⬅️ 추가된 부분 (2) — 첨부 저장 위치 (SQLite + 이미지 파일)
-memo_attach.configure(db_path="memo_data/attachments.db", files_dir="memo_data/files")
+# 그림·엑셀 원본 등 큰 파일은 static/ 아래에 둔다 → 브라우저가 파일로 한 번만 내려받는다
+# (.streamlit/config.toml 의 enableStaticServing = true 와 짝)
+memo_attach.configure(db_path="memo_data/attachments.db", files_dir="static/memo_files")
 
 
 # --- 파일 저장/불러오기 함수 ---

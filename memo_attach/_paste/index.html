@@ -67,7 +67,7 @@
   var MAX_ROWS = 2000;
   var MAX_COLS = 200;
   var MAX_IMAGE_BYTES = 40 * 1024 * 1024;
-  var MAX_RAW_CHARS = 6 * 1024 * 1024;   // 엑셀 원본 HTML 보관 한도 (넘으면 서식 표만 저장)
+  var MAX_RAW_CHARS = 40 * 1024 * 1024;  // 엑셀 원본 HTML 보관 한도 (서버에는 파일로 저장 — 600행×150열 공정표 ≈ 8MB)
   // 엑셀이 셀 범위와 함께 복사한 도형(화살표·상자·그림·차트)의 흔적
   var SHAPE_RE = /v:shapes\s*=|o:gfxdata|<v:shape\b|<v:line\b/i;
   var BLANK_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
@@ -108,8 +108,10 @@
   }
   function applyHint() {
     hintEl().innerHTML = (forceMode === "image")
-      ? "🖼️ <b>이미지로 붙이기</b> 모드 — Ctrl+V 하면 화면 그림으로 저장됩니다."
-      : "📋 여기를 클릭하고 <b>Ctrl+V</b> — 엑셀 표는 <b>표 서식 그대로</b>, 화면 캡쳐는 <b>이미지</b>로 붙습니다.";
+      ? "🖼️ <b>원본 그림만</b> — Ctrl+V 하면 엑셀 범위·화면 캡쳐를 그림으로 저장합니다."
+      : (forceMode === "both")
+        ? "📋 여기를 클릭하고 <b>Ctrl+V</b> — 엑셀은 <b>표 서식</b>과 <b>원본 그림(선·화살표 포함)</b>을 함께 저장합니다."
+        : "📋 여기를 클릭하고 <b>Ctrl+V</b> — 엑셀 표는 <b>표 서식 그대로</b>, 화면 캡쳐는 <b>이미지</b>로 붙습니다.";
   }
   window.addEventListener("resize", setHeight);
 
@@ -212,15 +214,29 @@
         var cs = Math.max(1, cell.colSpan || 1);
         var rs = Math.max(1, cell.rowSpan || 1);
         var info = readCell(cell);
-        if (cs > 1) info.cs = cs;
-        if (rs > 1) info.rs = rs;
+        // 엑셀은 도형이 놓인 자리를 '가짜 병합'(mso-ignore:colspan-rowspan)으로 적는다 → 진짜 병합이 아니다.
+        // 가린 칸들은 빈 칸(fk)으로 되살린다 (배경색은 원본 그림에서 읽어 채운다)
+        var fake = (cs > 1 || rs > 1) && /mso-ignore:\s*colspan-rowspan/i.test(cell.getAttribute("style") || "");
+        if (fake) info.fsp = 1;
+        // 도형이 걸린 칸은 엑셀이 칸 서식(class)을 빼고 적는다 → 배경색을 원본 그림에서 읽어야 한다
+        if (!fake && cell.childNodes.length && !cell.className) {
+          var ih = cell.innerHTML;
+          if (ih.indexOf("v:shape") >= 0 || ih.indexOf("vglayout") >= 0) info.sha = 1;
+        }
+        else {
+          if (cs > 1) info.cs = cs;
+          if (rs > 1) info.rs = rs;
+        }
         ensure(r, c);
         grid[r][c] = info;
         pos[r + ":" + k] = [r, c];
         for (var i = 0; i < rs; i++) {
           for (var j = 0; j < cs; j++) {
             taken[(r + i) + ":" + (c + j)] = 1;
-            if (i || j) ensure(r + i, c + j);
+            if (i || j) {
+              ensure(r + i, c + j);
+              if (fake) grid[r + i][c + j] = { v: "", fk: 1 };
+            }
           }
         }
         c += cs;
@@ -245,7 +261,7 @@
       var w = null;
       for (var row = 0; row < grid.length; row++) {
         var cinfo = grid[row][col];
-        if (cinfo && !cinfo.cs) {                 // 가로 병합이 아닌 셀만 기준으로
+        if (cinfo && !cinfo.cs && !cinfo.fsp && !cinfo.fk) {   // 가로 병합이 아닌 실제 셀만 기준으로
           var domCell = findDomCell(rows, row, col, grid);
           if (domCell) {
             var bw = Math.round(domCell.getBoundingClientRect().width) + 3;
@@ -264,7 +280,7 @@
     if (!rows[r]) return null;
     var idx = 0;
     for (var i = 0; i < c; i++) {
-      if (grid[r][i] !== null) idx++;
+      if (grid[r][i] !== null && !grid[r][i].fk) idx++;
     }
     return rows[r].cells[idx] || null;
   }
@@ -358,6 +374,61 @@
 
   function r1(n) { return Math.round(n * 10) / 10; }
 
+  // VML style 의 길이 값(pt/px/in/cm) → px
+  function cssPx(style, prop) {
+    var m = new RegExp("(?:^|;)\\s*" + prop + "\\s*:\\s*(-?[\\d.]+)\\s*(pt|px|in|cm|mm)?", "i").exec(style || "");
+    if (!m) return 0;
+    var v = parseFloat(m[1]) || 0, u = (m[2] || "px").toLowerCase();
+    return u === "pt" ? v * 96 / 72 : u === "in" ? v * 96 : u === "cm" ? v * 96 / 2.54 : u === "mm" ? v * 96 / 25.4 : v;
+  }
+
+  // 엑셀이 HTML에 적어준 <col width>·<tr height> 로 원래 열 너비·행 높이(px)를 구한다.
+  // (큰 범위는 엑셀이 table-layout:fixed 를 빼고 보내서 브라우저 배치로 재면 열 너비가 엉뚱해진다)
+  function excelGrid(t, rows, res) {
+    var xw = [], xwc = [], cols = t.querySelectorAll("col");
+    for (var i = 0; i < cols.length && xw.length < res.cols; i++) {
+      var span = parseInt(cols[i].getAttribute("span"), 10) || 1;
+      var cst = cols[i].getAttribute("style") || "";
+      var w = parseFloat(cols[i].getAttribute("width")) || cssPx(cst, "width");
+      // mso-width-alt ÷ 256 = 엑셀이 파일에 저장하는 열 너비 값 그대로 (반올림된 px보다 정확)
+      var alt = /mso-width-alt\s*:\s*(\d+)/i.exec(cst);
+      for (var j = 0; j < span && xw.length < res.cols; j++) {
+        xw.push(r1(w || 64));
+        // 없으면 style 의 pt 너비 ÷ 6 (엑셀 열 너비 1 = 6pt)
+        var ptw = /(?:^|;)\s*width\s*:\s*([\d.]+)pt/i.exec(cst);
+        xwc.push(alt ? Math.round(parseInt(alt[1], 10) / 256 * 1000) / 1000
+                     : ptw ? Math.round(parseFloat(ptw[1]) / 6 * 1000) / 1000 : null);
+      }
+    }
+    if (xw.length < res.cols) {          // <col> 이 없으면 실제 셀 폭으로
+      var inv = Object.create(null);
+      for (var key in res.pos) inv[res.pos[key][0] + ":" + res.pos[key][1]] = key;
+      for (var c = xw.length; c < res.cols; c++) {
+        var mw = null;
+        for (var r = 0; r < res.rows && mw === null; r++) {
+          var info = res.grid[r][c];
+          if (!info || info.cs || info.fsp || info.fk || !inv[r + ":" + c]) continue;
+          var dc = rows[r] && rows[r].cells[+inv[r + ":" + c].split(":")[1]];
+          if (dc) mw = r1(dc.getBoundingClientRect().width);
+        }
+        xw.push(mw || 64);
+      }
+    }
+    var xh = [];
+    for (var r2 = 0; r2 < res.rows; r2++) {
+      var row = rows[r2], h = 0;
+      if (row) h = cssPx(row.getAttribute("style") || "", "height") || parseFloat(row.getAttribute("height")) ||
+                   row.getBoundingClientRect().height;
+      xh.push(r1(h || 20));
+    }
+    var colL = [], rowT = [], acc = 0;
+    xw.forEach(function (w0) { colL.push(acc); acc += w0; });
+    var totalW = acc;
+    acc = 0;
+    xh.forEach(function (h0) { rowT.push(acc); acc += h0; });
+    return { xw: xw, xwc: xwc, xh: xh, colL: colL, rowT: rowT, W: totalW, H: acc };
+  }
+
   function measureShapes(html, res, snap) {
     rawStage.innerHTML = html;
     try {
@@ -374,34 +445,72 @@
       var tr = t.getBoundingClientRect();
       if (tr.width < 2 || tr.height < 2) return {};
       var rows = Array.prototype.slice.call(t.rows);
+      var G = excelGrid(t, rows, res);
+      var xw = G.xw, xh = G.xh;
 
-      // 엑셀 원래 열 너비·행 높이 (px) + 셀 줄바꿈 설정
-      var xw = [], xh = [], inv = Object.create(null);
-      for (var key in res.pos) inv[res.pos[key][0] + ":" + res.pos[key][1]] = key;
-      for (var c = 0; c < res.cols; c++) {
-        var w = null;
-        for (var r = 0; r < res.rows && w === null; r++) {
-          var info = res.grid[r][c];
-          if (!info || info.cs || !inv[r + ":" + c]) continue;
-          var k = +inv[r + ":" + c].split(":")[1];
-          var dc = rows[r] && rows[r].cells[k];
-          if (dc) w = r1(dc.getBoundingClientRect().width);
-        }
-        xw.push(w || 64);
-      }
+      // 셀 줄바꿈·원래 글자 크기
       for (var r2 = 0; r2 < res.rows; r2++) {
         var row = rows[r2];
-        xh.push(row ? r1(row.getBoundingClientRect().height) : 20);
         if (!row) continue;
         for (var k2 = 0; k2 < row.cells.length; k2++) {
           var p = res.pos[r2 + ":" + k2];
           if (!p || !res.grid[p[0]][p[1]]) continue;
-          var ws = window.getComputedStyle(row.cells[k2]).whiteSpace;
+          var rcs = window.getComputedStyle(row.cells[k2]);
+          var ws = rcs.whiteSpace;
           if (ws === "normal" || ws === "pre-wrap" || ws === "pre-line") res.grid[p[0]][p[1]].wr = 1;
+          // 엑셀 원래 글자 크기(pt) — 11pt가 아닐 때만 (엑셀 파일로 내려받을 때 씀)
+          var fpt = Math.round(parseFloat(rcs.fontSize) * 0.75 * 2) / 2;
+          if (fpt && fpt !== 11) res.grid[p[0]][p[1]].xf = fpt;
         }
       }
 
-      var sx = snap.naturalWidth / tr.width, sy = snap.naturalHeight / tr.height;
+      // 칸(DOM) → 엑셀 좌표(px)의 왼쪽 위
+      function cellOrigin(cell) {
+        if (!cell) return null;
+        var pp = res.pos[cell.parentNode.rowIndex + ":" + cell.cellIndex];
+        if (!pp) return null;
+        return { r: pp[0], c: pp[1], x: G.colL[pp[1]] || 0, y: G.rowT[pp[0]] || 0 };
+      }
+
+      // 엑셀 도형 원본(o:gfxdata)이 붙은 VML 위치 — 엑셀 파일(.xlsx)로 내려받을 때 도형을 제자리에 다시 놓는 데 쓴다
+      var vml = [];
+      var walker = document.createTreeWalker(t, NodeFilter.SHOW_COMMENT, null);
+      var cm;
+      while ((cm = walker.nextNode())) {
+        var data = cm.data || "";
+        if (data.indexOf("gfxdata") < 0) continue;
+        var o = cellOrigin(outerCell(cm.parentNode, t)) || { x: 0, y: 0 };
+        var tagRe = /<v:\w+\b([^>]*?)o:gfxdata\s*=/gi, tm;
+        while ((tm = tagRe.exec(data))) {
+          var st = (/style\s*=\s*'([^']*)'|style\s*=\s*"([^"]*)"/i.exec(tm[1]) || []);
+          st = st[1] || st[2] || "";
+          var ml = cssPx(st, "margin-left"), mt = cssPx(st, "margin-top");
+          var ve = { x: r1(o.x + ml), y: r1(o.y + mt), w: r1(cssPx(st, "width")), h: r1(cssPx(st, "height")),
+                     mx: r1(ml), my: r1(mt) };
+          if (o.r !== undefined) { ve.r = o.r; ve.c = o.c; }
+          vml.push(ve);
+        }
+      }
+
+      // 도형 그림 자리 (엑셀 좌표) — 칸 안 위치는 실제 배치에서, 칸 자리는 엑셀 숫자에서
+      var spots = [];
+      imgs.forEach(function (im) {
+        var ir = im.getBoundingClientRect();
+        if (ir.width < 1 || ir.height < 1) return;
+        var cell = outerCell(im, t), o2 = cellOrigin(cell), s = { w: r1(ir.width), h: r1(ir.height) };
+        if (o2) {
+          var cr = cell.getBoundingClientRect();
+          s.r = o2.r; s.c = o2.c;
+          s.dx = r1(ir.left - cr.left); s.dy = r1(ir.top - cr.top);
+          s.x = r1(o2.x + s.dx); s.y = r1(o2.y + s.dy);
+        } else {
+          s.x = r1(ir.left - tr.left); s.y = r1(ir.top - tr.top);
+        }
+        spots.push(s);
+      });
+      if (!snap) return { shapes: [], xw: xw, xwc: G.xwc, xh: xh, vml: vml };
+
+      var sx = snap.naturalWidth / G.W, sy = snap.naturalHeight / G.H;
       var okScale = sx > 0.4 && sx < 5 && sy > 0.4 && sy < 5 && Math.abs(sx / sy - 1) < 0.2;
       var bgs = [];
       res.grid.forEach(function (gr) {
@@ -413,28 +522,51 @@
         });
       });
 
+      // 가짜 병합에 가려졌던 칸: 원본 그림에서 칸 색을 읽어 배경색으로 (공정표 막대가 끊기지 않게)
+      // 큰 그림(공정표는 9천만 화소)은 한 번만 줄여 그려서 한꺼번에 읽는다
+      var need = [];
+      res.grid.forEach(function (gr, ri) {
+        gr.forEach(function (cell, ci) { if (cell && (cell.fk || cell.fsp || cell.sha) && !cell.bg) need.push([ri, ci, cell]); });
+      });
+      if (okScale && need.length) {
+        try {
+          var k = Math.min(1, Math.sqrt(12e6 / (snap.naturalWidth * snap.naturalHeight)));
+          var SW = Math.max(1, Math.round(snap.naturalWidth * k)), SH = Math.max(1, Math.round(snap.naturalHeight * k));
+          var cv2 = document.createElement("canvas"); cv2.width = SW; cv2.height = SH;
+          var cx2 = cv2.getContext("2d", { willReadFrequently: true });
+          cx2.drawImage(snap, 0, 0, SW, SH);
+          var all = cx2.getImageData(0, 0, SW, SH).data;
+          var fx = sx * k, fy = sy * k;
+          need.forEach(function (n) {
+            var ri = n[0], ci = n[1], cell = n[2];
+            var votes = Object.create(null), best = null, total = 0;
+            for (var a1 = 1; a1 <= 3; a1++) {
+              for (var b1 = 1; b1 <= 3; b1++) {
+                var X = Math.floor((G.colL[ci] + xw[ci] * a1 / 4) * fx), Y = Math.floor((G.rowT[ri] + xh[ri] * b1 / 4) * fy);
+                if (X < 0 || Y < 0 || X >= SW || Y >= SH) continue;
+                var q = (Y * SW + X) * 4, R = all[q], Gc = all[q + 1], B = all[q + 2];
+                total++;
+                if (Math.max(R, Gc, B) < 90) continue;                       // 글자·선
+                var key2 = (R >> 3) + "," + (Gc >> 3) + "," + (B >> 3);
+                votes[key2] = (votes[key2] || 0) + 1;
+                if (!best || votes[key2] > votes[best.k]) best = { k: key2, c: [R, Gc, B] };
+              }
+            }
+            if (best && votes[best.k] >= Math.max(3, total / 2) && Math.min.apply(null, best.c) < 235) {
+              cell.bg = "#" + best.c.map(function (v0) { return ("0" + v0.toString(16)).slice(-2); }).join("");
+            }
+          });
+        } catch (e) {}
+      }
+
       var shapes = [];
-      imgs.forEach(function (im) {
-        var ir = im.getBoundingClientRect();
-        if (ir.width < 1 || ir.height < 1) return;
-        var x = ir.left - tr.left, y = ir.top - tr.top;
-        var s = { x: r1(x), y: r1(y), w: r1(ir.width), h: r1(ir.height) };
-        var cell = outerCell(im, t);
-        if (cell) {
-          var p2 = res.pos[cell.parentNode.rowIndex + ":" + cell.cellIndex];
-          if (p2) {
-            var cr = cell.getBoundingClientRect();
-            s.r = p2[0]; s.c = p2[1];
-            s.dx = r1(ir.left - cr.left);
-            s.dy = r1(ir.top - cr.top);
-          }
-        }
+      spots.forEach(function (s) {
         if (okScale) {
-          try { s.src = cropShape(snap, sx, sy, x, y, ir.width, ir.height, bgs); } catch (e) {}
+          try { s.src = cropShape(snap, sx, sy, s.x, s.y, s.w, s.h, bgs); } catch (e) {}
         }
         shapes.push(s);
       });
-      return { shapes: shapes, xw: xw, xh: xh };
+      return { shapes: shapes, xw: xw, xwc: G.xwc, xh: xh, vml: vml };
     } finally {
       rawStage.innerHTML = "";
     }
@@ -443,7 +575,13 @@
   function withShapes(html, res, file, cb) {
     var done = false;
     function finish(extra) { if (!done) { done = true; cb(extra || {}); } }
-    setTimeout(function () { finish({}); }, 20000);
+    if (!file) {   // 범위 그림이 없으면 도형 위치만 잰다
+      var ex = {};
+      try { ex = measureShapes(html, res, null); } catch (e) { ex = {}; }
+      finish(ex);
+      return;
+    }
+    setTimeout(function () { finish({}); }, 30000);
     var fr = new FileReader();
     fr.onerror = function () { finish({}); };
     fr.onload = function () {
@@ -452,7 +590,9 @@
       img.onerror = function () { finish({}); };
       img.onload = function () {
         var extra = {};
+        var T1 = performance.now();
         try { extra = measureShapes(html, res, img); } catch (e) { extra = {}; }
+        try { console.debug('[memo] 도형·원본 그림', Math.round(performance.now() - T1), 'ms'); } catch (e0) {}
         extra.snap = url; extra.snapW = img.naturalWidth; extra.snapH = img.naturalHeight;
         finish(extra);
       };
@@ -462,14 +602,13 @@
   }
 
   // 엑셀 원본 HTML을 그대로 보관한다 — 다시 복사할 때 엑셀이 도형(o:gfxdata)까지 원래대로 되살린다.
-  // 내 PC 임시파일 경로(file:///)는 잘라낸 도형 그림으로 바꿔둔다 (다른 프로그램용 대체 그림).
+  // VML 쪽 그림 경로(v:imagedata)는 건드리지 않는다: 바꾸면 엑셀이 원래 도형 대신 그림으로 넣는다(실측 298개 중 90개).
+  // 일반 <img>(다른 프로그램용 대체 그림)의 내 PC 임시파일 경로만 잘라낸 도형 그림으로 바꾼다.
   function prepareRaw(html, shapes) {
     var i = html.search(/<html[\s>]/i);
     var out = i > 0 ? html.slice(i) : html;
-    var vi = 0, ii = 0;
+    var ii = 0;
     function pick(n) { return (shapes && shapes[n] && shapes[n].src) || BLANK_PNG; }
-    out = out.replace(/(<v:imagedata\b[^>]*?\bsrc\s*=\s*["'])file:[^"']*(["'])/gi,
-                      function (m, a, b) { return a + pick(vi++) + b; });
     out = out.replace(/(<img\b[^>]*?\bsrc\s*=\s*["'])file:[^"']*(["'])/gi,
                       function (m, a, b) { return a + pick(ii++) + b; });
     return out;
@@ -540,11 +679,13 @@
 
     // 1) 표 (엑셀 셀 범위 / 워드·PPT 안의 표) — 최우선
     if (html) {
+      var T0 = performance.now();
       stage.innerHTML = html;                  // 스타일이 적용된 상태로 렌더 (측정용)
       var table = stage.querySelector("table");
       if (table) {
         var res = null;
         try { res = extractTable(table); } catch (err3) { res = null; }
+        try { console.debug('[memo] 표 읽기', Math.round(performance.now() - T0), 'ms'); } catch (e0) {}
         if (res) {
           stage.innerHTML = "";
           var isExcel = /urn:schemas-microsoft-com:office:excel/i.test(html);
@@ -556,24 +697,34 @@
             };
             var nShapes = 0;
             if (extra && extra.shapes && extra.shapes.length) {
-              v.shapes = extra.shapes; v.xw = extra.xw; v.xh = extra.xh;
+              v.shapes = extra.shapes;
               nShapes = extra.shapes.length;
             }
-            if (extra && extra.snap) { v.snap = extra.snap; v.snapW = extra.snapW; v.snapH = extra.snapH; }
+            if (extra && extra.xw) { v.xw = extra.xw; v.xh = extra.xh; v.xwc = extra.xwc; }
+            if (extra && extra.vml && extra.vml.length) { v.vml = extra.vml; nShapes = Math.max(nShapes, extra.vml.length); }
+            var snapNote = "";
+            if (keepSnap) {
+              if (extra && extra.snap) { v.snap = extra.snap; v.snapW = extra.snapW; v.snapH = extra.snapH; snapNote = " + 원본 그림"; }
+              else if (isExcel) snapNote = " (원본 그림은 클립보드에 없어 표만 저장)";
+            }
             var rawNote = "";
             if (isExcel && !res.truncated) {
               var raw = prepareRaw(html, v.shapes);
               if (raw.length <= MAX_RAW_CHARS) v.raw = raw;
               else rawNote = " (원본이 너무 커서 서식 표로만 저장)";
             }
+            say("💾 저장하는 중… (" + res.rows + "행 × " + res.cols + "열)", "");
             setValue(v);
             say("📊 표 붙여넣기 완료 (" + res.rows + "행 × " + res.cols + "열" +
-                (nShapes ? ", 도형 " + nShapes + "개" : "") + ")" +
+                (nShapes ? ", 도형 " + nShapes + "개" : "") + ")" + snapNote +
                 (res.truncated ? " — 크기가 커서 일부만 가져왔습니다." : "") + rawNote, "ok");
             resetZone();
           };
-          if (hasShapes && file && file.size <= MAX_IMAGE_BYTES) {
-            say("📊 표와 도형(화살표 등)을 읽는 중…", "");
+          // '원본 그림'을 체크했으면 엑셀이 함께 넣은 범위 그림을 표와 같이 저장한다 (도형이 없어도)
+          var keepSnap = forceMode === "both";
+          if (file && file.size > MAX_IMAGE_BYTES) file = null;
+          if (hasShapes || (keepSnap && file)) {
+            say(hasShapes ? "📊 표와 도형(선·화살표 등)을 읽는 중…" : "📊 표와 원본 그림을 읽는 중…", "");
             withShapes(html, res, file, finishTable);
           } else {
             finishTable(null);

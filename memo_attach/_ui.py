@@ -9,6 +9,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from . import _store
+from ._xlsx import build_xlsx
 from ._render import (
     TABLE_CSS,
     has_shapes,
@@ -44,17 +45,71 @@ def _get_table_component():
     return _table_component
 
 
-def table_view(payload: Dict[str, Any], key: str, caption: str = "") -> None:
+# --------------------------------------------------------------------------- #
+# 큰 첨부(공정표 등)는 화면에 그릴 때마다 통째로 보내지 않는다
+#   Streamlit 정적 파일(static/ 폴더, .streamlit/config.toml 의 enableStaticServing)로
+#   파일을 두고, 브라우저가 처음 한 번만 내려받는다. 정적 서빙이 꺼져 있으면 예전처럼 직접 보낸다.
+# --------------------------------------------------------------------------- #
+_INLINE_LIMIT = 300_000  # 이보다 큰 표·복사본은 파일로 보낸다 (글자 수)
+
+
+def _static_url(path: Optional[str]) -> Optional[str]:
+    """static/ 아래 파일이면 앱 기준 상대 주소(app/static/...)를 돌려준다."""
+    if not path:
+        return None
+    try:
+        if not st.get_option("server.enableStaticServing"):
+            return None
+        rel = Path(path).resolve().relative_to(Path("static").resolve())
+    except Exception:
+        return None
+    return "app/static/" + rel.as_posix()
+
+
+def _cached_file(block: Dict[str, Any], kind: str, make) -> Optional[str]:
+    """블록 내용이 바뀔 때만 새로 만드는 화면용·복사용 파일. 정적 서빙이 아니면 None."""
+    if not block.get("id") or not block.get("rev") or _static_url(str(_store.files_dir() / "x")) is None:
+        return None
+    path = _store.files_dir() / f"blk{block['id']}_{block['rev']}_{kind}"
+    if not path.exists():
+        _store.files_dir().mkdir(parents=True, exist_ok=True)
+        for old in _store.files_dir().glob(f"blk{block['id']}_*_{kind}"):
+            try:
+                old.unlink()
+            except Exception:
+                pass
+        path.write_text(make(), encoding="utf-8", newline="")
+    return _static_url(str(path))
+
+
+def table_view(payload: Dict[str, Any], key: str, caption: str = "", block: Optional[Dict[str, Any]] = None) -> None:
     """표를 서식 그대로 보여주고, 엑셀로 다시 복사할 수 있는 버튼을 함께 준다."""
-    _get_table_component()(
-        html=table_to_html(payload, wrap=False),
-        copy_html=table_to_copy_html(payload),
-        tsv=table_to_tsv(payload),
-        caption=caption,
-        mode="table",
-        key=key,
-        default=None,
-    )
+    args: Dict[str, Any] = {"caption": caption, "mode": "table"}
+    big = bool(block) and (int(payload.get("rows") or 0) * int(payload.get("cols") or 0) > 3000
+                           or bool(payload.get("raw_file")) or len(payload.get("raw") or "") > _INLINE_LIMIT)
+    src = _cached_file(block, "view.html", lambda: table_to_html(payload, wrap=False)) if big else None
+    if src:
+        args["html_src"] = src
+        # 엑셀 원본이 파일로 있으면 그 파일을 그대로 복사본으로 쓴다 (같은 내용을 두 벌 만들지 않게)
+        args["copy_src"] = _static_url(payload.get("raw_file")) or _cached_file(
+            block, "copy.html", lambda: table_to_copy_html(payload))
+        args["tsv_src"] = _cached_file(block, "tsv.txt", lambda: table_to_tsv(payload))
+    else:
+        args.update(html=table_to_html(payload, wrap=False), copy_html=table_to_copy_html(payload),
+                    tsv=table_to_tsv(payload))
+    _get_table_component()(key=key, default=None, **args)
+
+
+def _snap_size(block: Dict[str, Any]) -> tuple:
+    payload = block["payload"]
+    snap = payload.get("snap") or {}
+    w = int(round(sum(float(x or 0) for x in payload.get("xw") or []))) or snap.get("w") or 0
+    h = int(round(sum(float(x or 0) for x in payload.get("xh") or []))) or snap.get("h") or 0
+    sw, sh = snap.get("w") or 0, snap.get("h") or 0
+    if (not payload.get("xw")) and sw and sh:
+        # 엑셀 크기를 모르면 화면 배율(대개 125%)을 되돌려 원래 크기에 가깝게
+        w, h = int(sw / 1.25), int(sh / 1.25)
+    return w, h
 
 
 def snapshot_view(block: Dict[str, Any], key: str) -> None:
@@ -65,12 +120,15 @@ def snapshot_view(block: Dict[str, Any], key: str) -> None:
     if not p.exists():
         st.warning("원본 그림 파일을 찾을 수 없습니다. (앱이 재배포되면서 사라졌을 수 있어요)")
         return
-    payload = block["payload"]
-    uri = "data:image/png;base64," + base64.b64encode(p.read_bytes()).decode("ascii")
-    # 화면 배율(125% 등)로 커진 그림을 엑셀 원래 크기로 맞춘다
-    w = int(round(sum(float(x or 0) for x in payload.get("xw") or []))) or (payload.get("snap") or {}).get("w") or 0
-    h = int(round(sum(float(x or 0) for x in payload.get("xh") or []))) or (payload.get("snap") or {}).get("h") or 0
+    w, h = _snap_size(block)
     size = f' width="{w}" height="{h}"' if w and h else ""
+    url = _static_url(str(p))
+    if url:
+        # 그림은 파일 주소로 — 브라우저가 한 번만 내려받는다. 복사할 때 컴포넌트가 직접 읽어 넣는다.
+        _get_table_component()(html="", img_src=url, img_w=w, img_h=h, caption="", mode="picture",
+                               key=key, default=None)
+        return
+    uri = "data:image/png;base64," + base64.b64encode(p.read_bytes()).decode("ascii")
     view = f'<img src="{uri}"{size} style="max-width:none;display:block">'
     _get_table_component()(
         html=view,
@@ -123,11 +181,19 @@ def _render_block_body(block: Dict[str, Any], show_caption: bool = True, copyabl
     if kind == "table":
         if copyable:
             snap_ok = bool(block.get("file_path")) and bool(block["payload"].get("snap"))
-            if snap_ok and st.toggle("🖼️ 원본 그림으로 보기", key=f"ma_snap_{block['id']}",
-                                     help="엑셀에서 복사할 때 함께 들어온 그림 — 화살표·도형까지 원본 모습 그대로입니다."):
+            view = "📊 표"
+            if snap_ok:
+                view = st.radio(
+                    "보기", ["📊 표", "🖼️ 원본 그림", "📊+🖼️ 둘 다"], horizontal=True,
+                    key=f"ma_view_{block['id']}", label_visibility="collapsed",
+                    help="원본 그림은 엑셀에서 복사할 때 함께 들어온 그림 — 선·화살표·도형까지 엑셀 화면 그대로입니다. "
+                         "'둘 다'로 표와 그림을 위아래로 맞춰 볼 수 있습니다.",
+                )
+            if view != "🖼️ 원본 그림":
+                table_view(block["payload"], key=f"ma_tv_{block['id']}",
+                           caption=cap if show_caption else "", block=block)
+            if view != "📊 표":
                 snapshot_view(block, key=f"ma_sv_{block['id']}")
-            else:
-                table_view(block["payload"], key=f"ma_tv_{block['id']}", caption=cap if show_caption else "")
         else:
             if show_caption and cap:
                 st.markdown(f'<div class="ma-cap">{cap}</div>', unsafe_allow_html=True)
@@ -190,16 +256,27 @@ def attachment_panel(
         with head_l:
             st.markdown("##### 📎 엑셀 표 / 캡쳐 이미지 붙여넣기")
         with head_r:
-            mode_label = st.radio(
-                "붙여넣기 방식",
-                ["표로 (엑셀·기본)", "이미지로"],
-                horizontal=True,
-                key=f"ma_mode_{key}",
-                label_visibility="collapsed",
-                help="엑셀은 복사할 때 표와 그림을 함께 클립보드에 넣습니다. "
-                     "기본은 '표로'이고, 화면 캡쳐처럼 그림으로 남기고 싶을 때만 '이미지로'를 고르세요.",
-            )
-        mode = "image" if mode_label.startswith("이미지") else "auto"
+            c_tab, c_img = st.columns(2)
+            with c_tab:
+                want_table = st.checkbox(
+                    "📊 표(서식)", value=True, key=f"ma_want_table_{key}",
+                    help="엑셀 셀 범위를 서식(색·병합·테두리·열 너비) 그대로 표로 저장합니다. 값 편집·엑셀 복사가 됩니다.",
+                )
+            with c_img:
+                want_image = st.checkbox(
+                    "🖼️ 원본 그림", value=True, key=f"ma_want_image_{key}",
+                    help="엑셀이 복사할 때 함께 넣어주는 '범위 그림'도 저장합니다. 공정표 막대·연결선·화살표까지 "
+                         "엑셀 화면 그대로 남아서 표와 맞춰 볼 수 있습니다.",
+                )
+        if want_table and want_image:
+            mode = "both"
+        elif want_table:
+            mode = "auto"
+        elif want_image:
+            mode = "image"
+        else:
+            st.warning("표나 원본 그림 중 하나 이상은 체크해 주세요.")
+            mode = "auto"
         pasted = paste_box(key=pkey, mode=mode)
         if pasted:
             new_id = _store.add_block(memo_id, pasted)
@@ -221,8 +298,9 @@ def attachment_panel(
         if b["kind"] == "table":
             p = b["payload"]
             head = head or f'{p.get("rows", "?")}행 × {p.get("cols", "?")}열'
-            if p.get("shapes"):
-                head += f' · 도형 {len(p["shapes"])}개'
+            n_sh = max(len(p.get("shapes") or []), len(p.get("vml") or []))
+            if n_sh:
+                head += f' · 도형 {n_sh}개'
         elif b["kind"] == "image":
             p = b["payload"]
             if not head and p.get("w"):
@@ -255,12 +333,20 @@ def attachment_panel(
                     st.rerun()
             with c4:
                 if b["kind"] == "table":
-                    xlsx = table_to_xlsx_bytes(b["payload"])
-                    if xlsx:
+                    try:
+                        import openpyxl  # noqa: F401
+                        has_xl = True
+                    except Exception:
+                        has_xl = False
+                    if has_xl:
+                        # 누를 때 만든다 (600행×150열 공정표는 몇 초 걸려서 화면을 그릴 때마다 만들지 않게)
                         st.download_button(
-                            "엑셀", xlsx, file_name=f"표_{b['id']}.xlsx",
+                            "엑셀", (lambda pl=b["payload"]: build_xlsx(pl, _store.read_raw(pl)) or b""),
+                            file_name=f"표_{b['id']}.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            key=f"ma_xlsx_{b['id']}", use_container_width=True,
+                            key=f"ma_xlsx_{b['id']}", use_container_width=True, on_click="ignore",
+                            help="열 너비·행 높이·서식·병합 + 선·화살표 같은 엑셀 도형까지 원본 그대로 담은 엑셀 파일. "
+                                 "엑셀에 붙여넣으면 열 너비가 안 따라오는 큰 공정표는 이 파일을 여세요.",
                         )
                     else:
                         st.download_button(

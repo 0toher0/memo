@@ -55,10 +55,44 @@
   var capEl = document.getElementById("cap");
   var msg = document.getElementById("msg");
   var stage = document.getElementById("stage");
+  var bExcel = document.getElementById("b-excel");
+  var bTsv = document.getElementById("b-tsv");
 
-  var tableHtml = "";
-  var copyHtml = "";
-  var tsv = "";
+  // 큰 표·그림은 Python이 파일 주소(app/static/...)만 넘겨준다 → 처음 한 번만 내려받는다
+  var BASE = (function () {
+    var u = "";
+    try { u = new URLSearchParams(location.search).get("streamlitUrl") || ""; } catch (e) {}
+    if (!u) u = location.href.split("/component/")[0] + "/";
+    return u.charAt(u.length - 1) === "/" ? u : u + "/";
+  })();
+  var cache = Object.create(null);   // 주소 -> {p: Promise, v: 값}
+  function load(src, asDataUrl) {
+    if (!src) return Promise.resolve("");
+    var key = (asDataUrl ? "d:" : "t:") + src;
+    if (!cache[key]) {
+      var ent = cache[key] = { v: null, p: null };
+      ent.p = fetch(BASE + src, { cache: "force-cache" }).then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return asDataUrl ? r.blob() : r.text();
+      }).then(function (x) {
+        if (!asDataUrl) return x;
+        return new Promise(function (ok, bad) {
+          var fr = new FileReader();
+          fr.onload = function () { ok(String(fr.result)); };
+          fr.onerror = bad;
+          fr.readAsDataURL(x);
+        });
+      }).then(function (x) { ent.v = x; return x; }, function (err) { delete cache[key]; throw err; });
+    }
+    return cache[key].p;
+  }
+  function ready(src, asDataUrl) {
+    var ent = cache[(asDataUrl ? "d:" : "t:") + src];
+    return ent && ent.v !== null ? ent.v : null;
+  }
+
+  var a = {};          // 지금 받은 인자
+  var shownKey = "";
   var mode = "table";
 
   function post(m) { m.isStreamlitMessage = true; window.parent.postMessage(m, "*"); }
@@ -67,24 +101,35 @@
   }
   post({ type: "streamlit:componentReady", apiVersion: 1 });
 
-  window.addEventListener("message", function (e) {
-    if (!e.data || e.data.type !== "streamlit:render") return;
-    var a = e.data.args || {};
-    if (typeof a.html === "string" && a.html !== tableHtml) {
-      tableHtml = a.html;
-      wrap.innerHTML = tableHtml;
-    }
-    if (typeof a.tsv === "string") tsv = a.tsv;
-    copyHtml = typeof a.copy_html === "string" ? a.copy_html : "";
-    if (a.mode && a.mode !== mode) {
-      mode = a.mode;
-      // 원본 그림 보기: 그림 한 장으로 복사 (엑셀·PPT·카톡 어디든 원본 모습 그대로)
-      document.getElementById("b-excel").textContent =
-        mode === "picture" ? "🖼️ 그림으로 복사 (원본 모습 그대로)" : "📋 엑셀로 복사 (서식·도형 유지)";
-      document.getElementById("b-tsv").style.display = mode === "picture" ? "none" : "";
-    }
+  function show(html) {
+    wrap.innerHTML = html;
     var imgs = wrap.querySelectorAll("img");
     for (var i = 0; i < imgs.length; i++) imgs[i].onload = setHeight;
+    setHeight();
+  }
+
+  window.addEventListener("message", function (e) {
+    if (!e.data || e.data.type !== "streamlit:render") return;
+    a = e.data.args || {};
+    if (a.mode && a.mode !== mode) mode = a.mode;
+    bExcel.textContent = mode === "picture" ? "🖼️ 그림으로 복사 (원본 모습 그대로)" : "📋 엑셀로 복사 (서식·도형 유지)";
+    bTsv.style.display = mode === "picture" ? "none" : "";
+
+    var key = a.img_src ? "img:" + a.img_src : a.html_src ? "src:" + a.html_src : "inline:" + (a.html || "").length + ":" + (a.html || "").slice(0, 200);
+    if (key !== shownKey) {
+      shownKey = key;
+      if (a.img_src) {
+        var size = a.img_w && a.img_h ? ' width="' + a.img_w + '" height="' + a.img_h + '"' : "";
+        show('<img src="' + BASE + a.img_src + '"' + size + ' style="max-width:none;display:block" alt="원본 그림">');
+      } else if (a.html_src) {
+        show('<div style="font-size:13px;color:#6b7280;padding:8px 0">⏳ 큰 표를 불러오는 중…</div>');
+        var want = a.html_src;
+        load(want).then(function (h) { if (a.html_src === want) show(h); },
+                        function () { show('<div style="color:#d93025;font-size:13px">표를 불러오지 못했습니다. 새로고침해 주세요.</div>'); });
+      } else {
+        show(a.html || "");
+      }
+    }
     if (typeof a.caption === "string") {
       capEl.textContent = a.caption;
       capEl.style.display = a.caption ? "block" : "none";
@@ -92,9 +137,9 @@
     setHeight();
   });
 
-  function flash(text) {
+  function flash(text, keep) {
     msg.textContent = text;
-    setTimeout(function () { msg.textContent = ""; }, 2500);
+    if (!keep) setTimeout(function () { if (msg.textContent === text) msg.textContent = ""; }, 3500);
   }
 
   // 사용자가 버튼을 누른 '그 순간'에만 클립보드를 건드린다 (권한 필요 없음)
@@ -124,16 +169,56 @@
     return ok;
   }
 
-  document.getElementById("b-excel").addEventListener("click", function () {
-    var full = copyHtml || ('<html><body>' + tableHtml + '</body></html>');
-    if (copyBoth(full, tsv)) flash("✅ 복사됨 — 엑셀에서 Ctrl+V 하세요");
-    else flash("복사 실패 — 표를 직접 드래그해서 Ctrl+C 해주세요");
-  });
+  // 복사할 내용 준비 (큰 것은 파일에서) — 다 준비됐으면 [html, text], 아니면 null
+  function copyData(textOnly) {
+    if (mode === "picture") {
+      if (!a.img_src) return [a.copy_html || "", ""];
+      var uri = ready(a.img_src, true);
+      if (uri === null) return null;
+      var size = a.img_w && a.img_h ? ' width="' + a.img_w + '" height="' + a.img_h + '"' : "";
+      return ['<html><body><img src="' + uri + '"' + size + '></body></html>', ""];
+    }
+    var tsv = typeof a.tsv === "string" ? a.tsv : ready(a.tsv_src);
+    if (tsv === null) return null;
+    if (textOnly) return [null, tsv];
+    var html = a.copy_html || (a.copy_src ? ready(a.copy_src) : null);
+    if (html === null) return null;
+    return [html || ('<html><body>' + wrap.innerHTML + '</body></html>'), tsv];
+  }
+  function prefetch() {
+    var jobs = [];
+    if (mode === "picture") { if (a.img_src) jobs.push(load(a.img_src, true)); }
+    else {
+      if (a.copy_src) jobs.push(load(a.copy_src));
+      if (a.tsv_src) jobs.push(load(a.tsv_src));
+    }
+    return Promise.all(jobs);
+  }
 
-  document.getElementById("b-tsv").addEventListener("click", function () {
-    if (copyBoth(null, tsv)) flash("✅ 텍스트로 복사됨");
-    else flash("복사 실패 — 표를 직접 드래그해서 Ctrl+C 해주세요");
+  function doCopy(textOnly) {
+    var d = copyData(textOnly);
+    if (d) {
+      var ok = copyBoth(d[0], d[1]);
+      if (ok) flash(textOnly ? "✅ 텍스트로 복사됨" : "✅ 복사됨 — 엑셀에서 Ctrl+V 하세요");
+      else flash("복사 실패 — 한 번 더 눌러주세요");
+      return;
+    }
+    // 아직 내려받는 중: 받는 대로 바로 복사 (브라우저가 '방금 누른 것'으로 인정하는 몇 초 안이면 그대로 된다)
+    flash("⏳ 복사할 내용을 준비하는 중…", true);
+    prefetch().then(function () {
+      var d2 = copyData(textOnly);
+      if (d2 && copyBoth(d2[0], d2[1])) flash(textOnly ? "✅ 텍스트로 복사됨" : "✅ 복사됨 — 엑셀에서 Ctrl+V 하세요");
+      else flash("✅ 준비됐습니다 — 한 번 더 눌러주세요", true);
+    }, function () { flash("복사할 내용을 불러오지 못했습니다. 새로고침 후 다시 해주세요."); });
+  }
+
+  // 버튼에 마우스를 올리면 미리 받아둔다 → 누르는 즉시 복사
+  [bExcel, bTsv].forEach(function (b) {
+    b.addEventListener("pointerenter", function () { prefetch().catch(function () {}); });
+    b.addEventListener("focus", function () { prefetch().catch(function () {}); });
   });
+  bExcel.addEventListener("click", function () { doCopy(false); });
+  bTsv.addEventListener("click", function () { doCopy(true); });
 
   setTimeout(setHeight, 80);
   window.addEventListener("resize", setHeight);
