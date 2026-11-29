@@ -1,0 +1,4 @@
+memos.json
+memo_data/
+__pycache__/
+*.pyc

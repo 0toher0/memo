@@ -90,6 +90,20 @@ def _next_ord(conn: sqlite3.Connection, memo_id: str) -> int:
     return int(row["m"]) + 1
 
 
+def _save_data_url(data_url: str) -> Optional[tuple]:
+    """data:URL 이미지를 파일로 저장하고 (경로, mime)을 돌려준다."""
+    m = re.match(r"^data:([^;]+);base64,(.*)$", data_url or "", re.S)
+    if not m:
+        return None
+    mime, b64 = m.group(1), m.group(2)
+    ext = _MIME_EXT.get(mime.lower(), ".png")
+    _FILES_DIR.mkdir(parents=True, exist_ok=True)
+    name = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}{ext}"
+    target = _FILES_DIR / name
+    target.write_bytes(base64.b64decode(b64))
+    return str(target), mime
+
+
 def add_block(memo_id: str, value: Dict[str, Any]) -> Optional[int]:
     """붙여넣기 컴포넌트가 돌려준 값을 블록으로 저장하고 id를 반환."""
     _ensure()
@@ -101,32 +115,37 @@ def add_block(memo_id: str, value: Dict[str, Any]) -> Optional[int]:
     file_path: Optional[str] = None
 
     if kind == "image":
-        data_url = value.get("data") or ""
-        m = re.match(r"^data:([^;]+);base64,(.*)$", data_url, re.S)
-        if not m:
+        saved = _save_data_url(value.get("data") or "")
+        if not saved:
             return None
-        mime, b64 = m.group(1), m.group(2)
-        ext = _MIME_EXT.get(mime.lower(), ".png")
-        _FILES_DIR.mkdir(parents=True, exist_ok=True)
-        name = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}{ext}"
-        target = _FILES_DIR / name
-        target.write_bytes(base64.b64decode(b64))
-        file_path = str(target)
+        file_path, mime = saved
         payload = json.dumps(
             {"mime": mime, "w": value.get("w"), "h": value.get("h"), "bytes": value.get("bytes")},
             ensure_ascii=False,
         )
     elif kind == "table":
-        payload = json.dumps(
-            {
-                "grid": value.get("grid") or [],
-                "widths": value.get("widths") or [],
-                "rows": value.get("rows"),
-                "cols": value.get("cols"),
-                "plain": value.get("plain") or "",
-            },
-            ensure_ascii=False,
-        )
+        data: Dict[str, Any] = {
+            "grid": value.get("grid") or [],
+            "widths": value.get("widths") or [],
+            "rows": value.get("rows"),
+            "cols": value.get("cols"),
+            "plain": value.get("plain") or "",
+        }
+        # 엑셀 도형(화살표 등): 자리·잘라낸 그림 + 엑셀 원래 열 너비/행 높이
+        if value.get("shapes"):
+            data["shapes"] = value["shapes"]
+            data["xw"] = value.get("xw") or []
+            data["xh"] = value.get("xh") or []
+        # 엑셀 원본 HTML — 다시 복사할 때 도형까지 원래대로 되살리는 데 쓴다
+        if value.get("raw"):
+            data["raw"] = value["raw"]
+        # 엑셀이 함께 넣어준 '범위 전체 그림'(원본 모습 그대로) → 파일로 보관
+        if value.get("snap"):
+            saved = _save_data_url(value["snap"])
+            if saved:
+                file_path = saved[0]
+                data["snap"] = {"w": value.get("snapW"), "h": value.get("snapH")}
+        payload = json.dumps(data, ensure_ascii=False)
     elif kind == "html":
         payload = json.dumps({"html": value.get("html") or "", "plain": value.get("plain") or ""}, ensure_ascii=False)
     else:  # text

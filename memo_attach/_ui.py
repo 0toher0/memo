@@ -11,6 +11,8 @@ import streamlit.components.v1 as components
 from . import _store
 from ._render import (
     TABLE_CSS,
+    has_shapes,
+    table_to_copy_html,
     apply_values,
     block_to_html,
     sanitize_html,
@@ -46,8 +48,36 @@ def table_view(payload: Dict[str, Any], key: str, caption: str = "") -> None:
     """표를 서식 그대로 보여주고, 엑셀로 다시 복사할 수 있는 버튼을 함께 준다."""
     _get_table_component()(
         html=table_to_html(payload, wrap=False),
+        copy_html=table_to_copy_html(payload),
         tsv=table_to_tsv(payload),
         caption=caption,
+        mode="table",
+        key=key,
+        default=None,
+    )
+
+
+def snapshot_view(block: Dict[str, Any], key: str) -> None:
+    """엑셀이 함께 복사해 준 '범위 전체 그림'을 원본 모습 그대로 보여주고, 그림으로 복사하게 한다."""
+    import base64
+
+    p = Path(block.get("file_path") or "")
+    if not p.exists():
+        st.warning("원본 그림 파일을 찾을 수 없습니다. (앱이 재배포되면서 사라졌을 수 있어요)")
+        return
+    payload = block["payload"]
+    uri = "data:image/png;base64," + base64.b64encode(p.read_bytes()).decode("ascii")
+    # 화면 배율(125% 등)로 커진 그림을 엑셀 원래 크기로 맞춘다
+    w = int(round(sum(float(x or 0) for x in payload.get("xw") or []))) or (payload.get("snap") or {}).get("w") or 0
+    h = int(round(sum(float(x or 0) for x in payload.get("xh") or []))) or (payload.get("snap") or {}).get("h") or 0
+    size = f' width="{w}" height="{h}"' if w and h else ""
+    view = f'<img src="{uri}"{size} style="max-width:none;display:block">'
+    _get_table_component()(
+        html=view,
+        copy_html=f"<html><body><img src=\"{uri}\"{size}></body></html>",
+        tsv="",
+        caption="",
+        mode="picture",
         key=key,
         default=None,
     )
@@ -92,7 +122,12 @@ def _render_block_body(block: Dict[str, Any], show_caption: bool = True, copyabl
 
     if kind == "table":
         if copyable:
-            table_view(block["payload"], key=f"ma_tv_{block['id']}", caption=cap if show_caption else "")
+            snap_ok = bool(block.get("file_path")) and bool(block["payload"].get("snap"))
+            if snap_ok and st.toggle("🖼️ 원본 그림으로 보기", key=f"ma_snap_{block['id']}",
+                                     help="엑셀에서 복사할 때 함께 들어온 그림 — 화살표·도형까지 원본 모습 그대로입니다."):
+                snapshot_view(block, key=f"ma_sv_{block['id']}")
+            else:
+                table_view(block["payload"], key=f"ma_tv_{block['id']}", caption=cap if show_caption else "")
         else:
             if show_caption and cap:
                 st.markdown(f'<div class="ma-cap">{cap}</div>', unsafe_allow_html=True)
@@ -186,6 +221,8 @@ def attachment_panel(
         if b["kind"] == "table":
             p = b["payload"]
             head = head or f'{p.get("rows", "?")}행 × {p.get("cols", "?")}열'
+            if p.get("shapes"):
+                head += f' · 도형 {len(p["shapes"])}개'
         elif b["kind"] == "image":
             p = b["payload"]
             if not head and p.get("w"):

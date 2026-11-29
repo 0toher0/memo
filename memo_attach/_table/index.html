@@ -30,13 +30,17 @@
     white-space: pre-wrap; overflow-wrap: break-word; vertical-align: middle;
   }
   table.ma-table th { background: #f2f3f5; font-weight: 600; }
+  .ma-fid { position: relative; display: inline-block; vertical-align: top; }
+  .ma-fid .ma-shape { position: absolute; pointer-events: none; max-width: none; }
+  table.ma-table.ma-x { table-layout: fixed; }
+  table.ma-table.ma-x td, table.ma-table.ma-x th { padding: 0 3px; white-space: nowrap; line-height: 1.2; overflow-wrap: normal; }
   #stage { position: absolute; left: -100000px; top: 0; }
 </style>
 </head>
 <body>
   <div id="cap"></div>
   <div id="bar">
-    <button class="btn" id="b-excel" title="다른 엑셀 파일에 Ctrl+V 하면 서식 그대로 들어갑니다">📋 엑셀로 복사 (서식 유지)</button>
+    <button class="btn" id="b-excel" title="다른 엑셀 파일에 Ctrl+V 하면 서식·도형(화살표 등) 그대로 들어갑니다">📋 엑셀로 복사 (서식·도형 유지)</button>
     <button class="btn" id="b-tsv" title="메모장·TBM 양식 등에 붙여넣을 때">📄 텍스트(탭 구분)로 복사</button>
     <span id="msg"></span>
   </div>
@@ -53,7 +57,9 @@
   var stage = document.getElementById("stage");
 
   var tableHtml = "";
+  var copyHtml = "";
   var tsv = "";
+  var mode = "table";
 
   function post(m) { m.isStreamlitMessage = true; window.parent.postMessage(m, "*"); }
   function setHeight() {
@@ -69,6 +75,16 @@
       wrap.innerHTML = tableHtml;
     }
     if (typeof a.tsv === "string") tsv = a.tsv;
+    copyHtml = typeof a.copy_html === "string" ? a.copy_html : "";
+    if (a.mode && a.mode !== mode) {
+      mode = a.mode;
+      // 원본 그림 보기: 그림 한 장으로 복사 (엑셀·PPT·카톡 어디든 원본 모습 그대로)
+      document.getElementById("b-excel").textContent =
+        mode === "picture" ? "🖼️ 그림으로 복사 (원본 모습 그대로)" : "📋 엑셀로 복사 (서식·도형 유지)";
+      document.getElementById("b-tsv").style.display = mode === "picture" ? "none" : "";
+    }
+    var imgs = wrap.querySelectorAll("img");
+    for (var i = 0; i < imgs.length; i++) imgs[i].onload = setHeight;
     if (typeof a.caption === "string") {
       capEl.textContent = a.caption;
       capEl.style.display = a.caption ? "block" : "none";
@@ -109,7 +125,7 @@
   }
 
   document.getElementById("b-excel").addEventListener("click", function () {
-    var full = '<html><body>' + tableHtml + '</body></html>';
+    var full = copyHtml || ('<html><body>' + tableHtml + '</body></html>');
     if (copyBoth(full, tsv)) flash("✅ 복사됨 — 엑셀에서 Ctrl+V 하세요");
     else flash("복사 실패 — 표를 직접 드래그해서 Ctrl+C 해주세요");
   });

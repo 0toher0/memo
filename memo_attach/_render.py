@@ -27,6 +27,10 @@ TABLE_CSS = """
   vertical-align: middle;
 }
 .ma-table th { background: #f2f3f5; font-weight: 600; }
+.ma-fid { position: relative; display: inline-block; vertical-align: top; }
+.ma-fid .ma-shape { position: absolute; pointer-events: none; max-width: none; }
+.ma-table.ma-x { table-layout: fixed; }
+.ma-table.ma-x td, .ma-table.ma-x th { padding: 0 3px; white-space: nowrap; line-height: 1.2; overflow-wrap: normal; }
 .ma-cap { font-size: 12px; color: #6b7280; margin: 0 0 4px 0; }
 .ma-rich {
   background: #fff; color: #111; border: 1px solid #e3e5e9; border-radius: 8px;
@@ -76,12 +80,186 @@ def _cell_style(cell: Dict[str, Any]) -> str:
     return ";".join(s)
 
 
+def has_shapes(payload: Dict[str, Any]) -> bool:
+    """엑셀 도형(화살표 등)이 함께 붙여넣어진 표인가."""
+    return bool(payload.get("shapes")) and bool(payload.get("xw")) and bool(payload.get("xh"))
+
+
+def _num(v: Any, default: float = 0.0) -> float:
+    try:
+        return float(v)
+    except Exception:
+        return default
+
+
+def _px(v: float) -> str:
+    return f"{v:.1f}".rstrip("0").rstrip(".") + "px"
+
+
+def _cell_at(payload: Dict[str, Any], x: float, y: float) -> Optional[tuple]:
+    """엑셀 좌표(px)가 들어가는 칸(병합이면 병합 시작 칸)의 (행, 열)."""
+    grid = payload.get("grid") or []
+    xw = [_num(w, 64) for w in payload.get("xw") or []]
+    xh = [_num(h, 20) for h in payload.get("xh") or []]
+    if not grid or not xw or not xh:
+        return None
+
+    def index(edges: List[float], v: float) -> int:
+        acc = 0.0
+        for i, size in enumerate(edges):
+            acc += size
+            if v + 3 < acc:  # 칸 경계에 걸친 도형(측정 오차 1~2px)은 다음 칸으로
+                return i
+        return len(edges) - 1
+
+    r, c = index(xh, y), index(xw, x)
+    for rr in range(r, -1, -1):
+        row = grid[rr] if rr < len(grid) else []
+        for cc in range(min(c, len(row) - 1), -1, -1):
+            cell = row[cc]
+            if cell is None:
+                continue
+            if rr + int(cell.get("rs", 1) or 1) > r and cc + int(cell.get("cs", 1) or 1) > c:
+                return (rr, cc)
+            break
+    return None
+
+
+def _fidelity_rows(payload: Dict[str, Any], shapes_in_cells: bool = False) -> str:
+    """엑셀 원래 열 너비·행 높이로 행을 그린다. 글자가 넘치면 옆 칸이 비었을 때만 이어서 보여준다(엑셀처럼)."""
+    grid = payload.get("grid") or []
+    xh = payload.get("xh") or []
+    by_cell: Dict[tuple, List[Dict[str, Any]]] = {}
+    if shapes_in_cells:
+        # 엑셀은 붙여넣은 그림을 '들어있는 칸의 왼쪽 위'에 놓는다 → 도형 왼쪽 위 점이 실제로 놓인 칸을 찾는다
+        for s in payload.get("shapes") or []:
+            if not s.get("src"):
+                continue
+            rc = _cell_at(payload, _num(s.get("x")), _num(s.get("y")))
+            if rc is None and s.get("r") is not None and s.get("c") is not None:
+                rc = (int(s["r"]), int(s["c"]))
+            if rc is not None:
+                by_cell.setdefault(rc, []).append(s)
+
+    col_left, row_top, acc = [], [], 0.0
+    for w in payload.get("xw") or [64]:
+        col_left.append(acc)
+        acc += _num(w, 64)
+    acc = 0.0
+    for h in xh or [20]:
+        row_top.append(acc)
+        acc += _num(h, 20)
+    nshape = [0]
+
+    def empty(r: int, c: int) -> bool:
+        if r >= len(grid) or c >= len(grid[r]):
+            return False
+        cell = grid[r][c]
+        return cell is not None and not str(cell.get("v", "")).strip()
+
+    out: List[str] = []
+    for r, row in enumerate(grid):
+        h = _num(xh[r]) if r < len(xh) else 0
+        out.append(f'<tr height="{round(h)}" style="height:{h * 0.75:.1f}pt">' if h else "<tr>")
+        for c, cell in enumerate(row):
+            if cell is None:
+                continue
+            tag = "th" if cell.get("th") else "td"
+            attrs = ""
+            cs = int(cell.get("cs", 1) or 1)
+            if cs > 1:
+                attrs += f' colspan="{cs}"'
+            if cell.get("rs"):
+                attrs += f' rowspan="{int(cell["rs"])}"'
+            style = _cell_style(cell)
+            if cell.get("wr"):
+                extra = "white-space:pre-wrap;overflow:hidden"
+            elif empty(r, c + cs):
+                extra = "overflow:visible"
+            else:
+                extra = "overflow:hidden"
+            style = (style + ";" if style else "") + extra
+            attrs += f' style="{style}"'
+            text = _html.escape(str(cell.get("v", "")))
+            pics = ""
+            cell_shapes = by_cell.get((r, c), [])
+            if cell_shapes:
+                vml = []
+                for s in cell_shapes:
+                    nshape[0] += 1
+                    w, h2 = _num(s.get("w")), _num(s.get("h"))
+                    dx = max(0.0, _num(s.get("x")) - col_left[min(c, len(col_left) - 1)])
+                    dy = max(0.0, _num(s.get("y")) - row_top[min(r, len(row_top) - 1)])
+                    # 엑셀용: 엑셀 자체 HTML과 같은 VML — 칸 안 위치(pt)까지 정확히 놓인다
+                    vml.append(
+                        f"<v:shape id=\"ma_s{nshape[0]}\" type=\"#_x0000_t75\" style=\"position:absolute;"
+                        f"margin-left:{dx * 0.75:.1f}pt;margin-top:{dy * 0.75:.1f}pt;width:{w * 0.75:.1f}pt;"
+                        f"height:{h2 * 0.75:.1f}pt;z-index:{nshape[0]}\"><v:imagedata src=\"{s['src']}\" o:title=\"\"/>"
+                        f"<x:ClientData ObjectType=\"Pict\"><x:SizeWithCells/></x:ClientData></v:shape>"
+                    )
+                # (엑셀은 '<![if !vml]>' 대체 그림까지 함께 넣어 도형이 두 번 생겨서 VML만 넣는다 — 워드·파워포인트도 VML을 읽는다)
+                pics = "<!--[if gte vml 1]>" + "".join(vml) + "<![endif]-->"
+            out.append(f"<{tag}{attrs}>{pics}{text}</{tag}>")
+        out.append("</tr>")
+    return "".join(out)
+
+
+def _fidelity_table(payload: Dict[str, Any]) -> str:
+    """도형이 있는 표 — 엑셀 원래 배치(열 너비·행 높이)대로 그리고 그 위에 도형을 원래 자리에 얹는다."""
+    xw = [_num(w, 64) for w in payload.get("xw") or []]
+    total = sum(xw)
+    cols = "".join(f'<col style="width:{_px(w)}">' for w in xw)
+    pics = []
+    for s in payload.get("shapes") or []:
+        if not s.get("src"):
+            continue
+        pics.append(
+            f'<img class="ma-shape" alt="" src="{s["src"]}" style="left:{_px(_num(s.get("x")))};'
+            f'top:{_px(_num(s.get("y")))};width:{_px(_num(s.get("w")))};height:{_px(_num(s.get("h")))}">'
+        )
+    return (
+        f'<div class="ma-fid" style="width:{_px(total)}">'
+        f'<table class="ma-table ma-x" style="width:{_px(total)}"><colgroup>{cols}</colgroup>'
+        f"{_fidelity_rows(payload)}</table>{''.join(pics)}</div>"
+    )
+
+
+def table_to_copy_html(payload: Dict[str, Any]) -> str:
+    """
+    '엑셀로 복사'할 때 클립보드에 넣을 HTML.
+
+    1) 엑셀 원본 HTML이 있으면 그대로 — 엑셀이 서식·도형(화살표 등)을 원래 도형으로 되살린다.
+    2) 없으면(값을 편집했거나 엑셀이 아닌 곳에서 온 표) 서식 표 + 도형은 그림으로 원래 칸에 넣는다.
+    """
+    raw = payload.get("raw")
+    if raw:
+        return raw
+    if has_shapes(payload):
+        xw = [_num(w, 64) for w in payload.get("xw") or []]
+        cols = "".join(f'<col width="{round(w)}" style="width:{_px(w)}">' for w in xw)
+        body = (
+            f'<table style="border-collapse:collapse;table-layout:fixed;width:{_px(sum(xw))}">'
+            f"{cols}{_fidelity_rows(payload, shapes_in_cells=True)}</table>"
+        )
+        return (
+            '<html xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" '
+            'xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">'
+            f"<body>{body}</body></html>"
+        )
+    body = table_to_html(payload, wrap=False)
+    return f"<html><body>{body}</body></html>"
+
+
 def table_to_html(payload: Dict[str, Any], caption: str = "", wrap: bool = True) -> str:
     grid = payload.get("grid") or []
     widths = payload.get("widths") or []
     parts: List[str] = ['<div class="ma-wrap">'] if wrap else []
     if caption:
         parts.append(f'<div class="ma-cap">{_html.escape(caption)}</div>')
+    if has_shapes(payload):
+        parts.append(_fidelity_table(payload))
+        parts.append("</div>" if wrap else "")
+        return "".join(parts)
     parts.append('<table class="ma-table">')
     # 열 너비는 colgroup(고정 폭) 대신 셀의 min-width 로 준다.
     # 그래야 ① 엑셀에서 넓게 잡아둔 열은 그 폭을 유지하고
@@ -184,6 +362,8 @@ def apply_values(payload: Dict[str, Any], rows: List[List[str]]) -> Dict[str, An
             new = rows[r][c]
             cell["v"] = "" if new is None else str(new)
     payload["grid"] = grid
+    # 값을 바꿨으니 엑셀 원본 HTML은 더 이상 맞지 않는다 → 이후 복사는 서식 표 + 도형 그림으로
+    payload.pop("raw", None)
     return payload
 
 

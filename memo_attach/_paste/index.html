@@ -42,6 +42,8 @@
     font-family: "Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif !important;
     white-space: nowrap !important;   /* 줄바꿈 없이 잰 폭 = 내용이 한 줄로 들어가는 폭 */
   }
+  /* 엑셀 원래 배치 그대로 그려보는 무대 (도형 위치·열 너비·행 높이 측정용) — 덮어쓰는 스타일 없음 */
+  #raw { position: absolute; left: -100000px; top: 0; }
 </style>
 </head>
 <body>
@@ -50,6 +52,7 @@
   </div>
   <div id="status"></div>
   <div id="stage" contenteditable="true"></div>
+  <div id="raw"></div>
 
 <script>
 (function () {
@@ -57,12 +60,17 @@
 
   var zone = document.getElementById("zone");
   var stage = document.getElementById("stage");
+  var rawStage = document.getElementById("raw");
   var statusEl = document.getElementById("status");
   var HINT = zone.innerHTML;
 
-  var MAX_ROWS = 400;
-  var MAX_COLS = 80;
-  var MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+  var MAX_ROWS = 2000;
+  var MAX_COLS = 200;
+  var MAX_IMAGE_BYTES = 40 * 1024 * 1024;
+  var MAX_RAW_CHARS = 6 * 1024 * 1024;   // 엑셀 원본 HTML 보관 한도 (넘으면 서식 표만 저장)
+  // 엑셀이 셀 범위와 함께 복사한 도형(화살표·상자·그림·차트)의 흔적
+  var SHAPE_RE = /v:shapes\s*=|o:gfxdata|<v:shape\b|<v:line\b/i;
+  var BLANK_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
   var counter = 0;
   var tag = Math.random().toString(36).slice(2, 10);
@@ -144,6 +152,8 @@
   function readCell(cell) {
     var cs = window.getComputedStyle(cell);
     var text = (cell.innerText || "").replace(/ /g, " ").replace(/\s+$/g, "");
+    // 도형이 붙은 칸은 엑셀이 안쪽에 배치용 표를 넣어 앞에 빈 줄·탭이 생긴다 → 앞 공백 제거
+    if (cell.querySelector("table,img")) text = text.replace(/^\s+/, "");
     var o = { v: text };
 
     var fw = cs.fontWeight;
@@ -157,7 +167,7 @@
     if (fg && fg !== "#000000" && fg !== "#000") o.fg = fg;
 
     var al = cs.textAlign;
-    if (al && al !== "start" && al !== "left" && al !== "-webkit-auto") o.al = al;
+    if (al && !/^(start|left|-webkit-auto|-webkit-left)$/.test(al)) o.al = al.replace("-webkit-", "");
     var va = cs.verticalAlign;
     if (va === "top" || va === "bottom") o.va = va;
 
@@ -180,6 +190,7 @@
     var rows = Array.prototype.slice.call(table.rows);
     if (!rows.length) return null;
     var grid = [];
+    var pos = Object.create(null);   // "DOM 행:DOM 칸" -> [grid 행, grid 열]
     var taken = Object.create(null);
     var maxc = 0;
     var truncated = false;
@@ -205,6 +216,7 @@
         if (rs > 1) info.rs = rs;
         ensure(r, c);
         grid[r][c] = info;
+        pos[r + ":" + k] = [r, c];
         for (var i = 0; i < rs; i++) {
           for (var j = 0; j < cs; j++) {
             taken[(r + i) + ":" + (c + j)] = 1;
@@ -244,7 +256,7 @@
       widths.push(w === null ? null : Math.min(420, Math.max(36, w)));
     }
 
-    return { grid: grid, widths: widths, rows: grid.length, cols: maxc, truncated: truncated };
+    return { grid: grid, widths: widths, rows: grid.length, cols: maxc, truncated: truncated, pos: pos };
   }
 
   // grid 좌표 -> 실제 DOM 셀 찾기 (같은 행에서 순서대로 세어감)
@@ -300,6 +312,169 @@
     }
   }
 
+  // ---------- 도형(화살표 등) ----------
+  // 엑셀은 도형을 HTML 안에 '내 PC 임시파일(file:///…png)'로만 넣어서 브라우저가 그림을 못 읽는다.
+  // 대신 클립보드에 같이 들어오는 '범위 전체 그림'에서 도형 자리만 잘라낸다.
+  //  1) #raw 무대에 엑셀 HTML을 원래 스타일 그대로 그려서 도형 자리(px)를 잰다
+  //  2) 범위 그림에서 같은 자리를 잘라 배경(흰색·눈금선·셀 배경색)을 투명하게 만든다
+  function hexRgb(h) {
+    h = String(h || "").replace("#", "");
+    if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    if (h.length !== 6) return null;
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  }
+
+  function outerCell(el, table) {
+    while (el && el !== table) {
+      if ((el.tagName === "TD" || el.tagName === "TH") && el.parentNode &&
+          el.parentNode.parentNode && el.parentNode.parentNode.closest &&
+          el.parentNode.parentNode.closest("table") === table) return el;
+      el = el.parentNode;
+    }
+    return null;
+  }
+
+  function cropShape(snap, sx, sy, x, y, w, h, bgs) {
+    var cw = Math.max(1, Math.round(w * sx)), ch = Math.max(1, Math.round(h * sy));
+    var cv = document.createElement("canvas");
+    cv.width = cw; cv.height = ch;
+    var ctx = cv.getContext("2d");
+    ctx.drawImage(snap, Math.round(x * sx), Math.round(y * sy), cw, ch, 0, 0, cw, ch);
+    var id = ctx.getImageData(0, 0, cw, ch), d = id.data;
+    for (var i = 0; i < d.length; i += 4) {
+      var r = d[i], g = d[i + 1], b = d[i + 2];
+      var mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+      var clear = mn >= 240 ||                                   // 흰 바탕
+                  (mx - mn <= 10 && mn >= 200);                  // 엑셀 눈금선(옅은 회색)
+      for (var k = 0; !clear && k < bgs.length; k++) {           // 셀 배경색
+        var c = bgs[k];
+        if (Math.abs(r - c[0]) + Math.abs(g - c[1]) + Math.abs(b - c[2]) <= 24) clear = true;
+      }
+      if (clear) d[i + 3] = 0;
+    }
+    ctx.putImageData(id, 0, 0);
+    return cv.toDataURL("image/png");
+  }
+
+  function r1(n) { return Math.round(n * 10) / 10; }
+
+  function measureShapes(html, res, snap) {
+    rawStage.innerHTML = html;
+    try {
+      var t = rawStage.querySelector("table");
+      if (!t) return {};
+      var imgs = Array.prototype.filter.call(t.querySelectorAll("img"), function (im) {
+        return im.hasAttribute("v:shapes") || /^file:/i.test(im.getAttribute("src") || "");
+      });
+      imgs.forEach(function (im) {
+        var w = parseFloat(im.getAttribute("width")) || 0, h = parseFloat(im.getAttribute("height")) || 0;
+        im.removeAttribute("src");
+        im.style.cssText = "display:inline-block;width:" + w + "px;height:" + h + "px;border:0;";
+      });
+      var tr = t.getBoundingClientRect();
+      if (tr.width < 2 || tr.height < 2) return {};
+      var rows = Array.prototype.slice.call(t.rows);
+
+      // 엑셀 원래 열 너비·행 높이 (px) + 셀 줄바꿈 설정
+      var xw = [], xh = [], inv = Object.create(null);
+      for (var key in res.pos) inv[res.pos[key][0] + ":" + res.pos[key][1]] = key;
+      for (var c = 0; c < res.cols; c++) {
+        var w = null;
+        for (var r = 0; r < res.rows && w === null; r++) {
+          var info = res.grid[r][c];
+          if (!info || info.cs || !inv[r + ":" + c]) continue;
+          var k = +inv[r + ":" + c].split(":")[1];
+          var dc = rows[r] && rows[r].cells[k];
+          if (dc) w = r1(dc.getBoundingClientRect().width);
+        }
+        xw.push(w || 64);
+      }
+      for (var r2 = 0; r2 < res.rows; r2++) {
+        var row = rows[r2];
+        xh.push(row ? r1(row.getBoundingClientRect().height) : 20);
+        if (!row) continue;
+        for (var k2 = 0; k2 < row.cells.length; k2++) {
+          var p = res.pos[r2 + ":" + k2];
+          if (!p || !res.grid[p[0]][p[1]]) continue;
+          var ws = window.getComputedStyle(row.cells[k2]).whiteSpace;
+          if (ws === "normal" || ws === "pre-wrap" || ws === "pre-line") res.grid[p[0]][p[1]].wr = 1;
+        }
+      }
+
+      var sx = snap.naturalWidth / tr.width, sy = snap.naturalHeight / tr.height;
+      var okScale = sx > 0.4 && sx < 5 && sy > 0.4 && sy < 5 && Math.abs(sx / sy - 1) < 0.2;
+      var bgs = [];
+      res.grid.forEach(function (gr) {
+        gr.forEach(function (cell) {
+          var rgb = cell && cell.bg && hexRgb(cell.bg);
+          if (rgb && bgs.length < 40 && !bgs.some(function (b) {
+            return b[0] === rgb[0] && b[1] === rgb[1] && b[2] === rgb[2];
+          })) bgs.push(rgb);
+        });
+      });
+
+      var shapes = [];
+      imgs.forEach(function (im) {
+        var ir = im.getBoundingClientRect();
+        if (ir.width < 1 || ir.height < 1) return;
+        var x = ir.left - tr.left, y = ir.top - tr.top;
+        var s = { x: r1(x), y: r1(y), w: r1(ir.width), h: r1(ir.height) };
+        var cell = outerCell(im, t);
+        if (cell) {
+          var p2 = res.pos[cell.parentNode.rowIndex + ":" + cell.cellIndex];
+          if (p2) {
+            var cr = cell.getBoundingClientRect();
+            s.r = p2[0]; s.c = p2[1];
+            s.dx = r1(ir.left - cr.left);
+            s.dy = r1(ir.top - cr.top);
+          }
+        }
+        if (okScale) {
+          try { s.src = cropShape(snap, sx, sy, x, y, ir.width, ir.height, bgs); } catch (e) {}
+        }
+        shapes.push(s);
+      });
+      return { shapes: shapes, xw: xw, xh: xh };
+    } finally {
+      rawStage.innerHTML = "";
+    }
+  }
+
+  function withShapes(html, res, file, cb) {
+    var done = false;
+    function finish(extra) { if (!done) { done = true; cb(extra || {}); } }
+    setTimeout(function () { finish({}); }, 20000);
+    var fr = new FileReader();
+    fr.onerror = function () { finish({}); };
+    fr.onload = function () {
+      var url = String(fr.result);
+      var img = new Image();
+      img.onerror = function () { finish({}); };
+      img.onload = function () {
+        var extra = {};
+        try { extra = measureShapes(html, res, img); } catch (e) { extra = {}; }
+        extra.snap = url; extra.snapW = img.naturalWidth; extra.snapH = img.naturalHeight;
+        finish(extra);
+      };
+      img.src = url;
+    };
+    fr.readAsDataURL(file);
+  }
+
+  // 엑셀 원본 HTML을 그대로 보관한다 — 다시 복사할 때 엑셀이 도형(o:gfxdata)까지 원래대로 되살린다.
+  // 내 PC 임시파일 경로(file:///)는 잘라낸 도형 그림으로 바꿔둔다 (다른 프로그램용 대체 그림).
+  function prepareRaw(html, shapes) {
+    var i = html.search(/<html[\s>]/i);
+    var out = i > 0 ? html.slice(i) : html;
+    var vi = 0, ii = 0;
+    function pick(n) { return (shapes && shapes[n] && shapes[n].src) || BLANK_PNG; }
+    out = out.replace(/(<v:imagedata\b[^>]*?\bsrc\s*=\s*["'])file:[^"']*(["'])/gi,
+                      function (m, a, b) { return a + pick(vi++) + b; });
+    out = out.replace(/(<img\b[^>]*?\bsrc\s*=\s*["'])file:[^"']*(["'])/gi,
+                      function (m, a, b) { return a + pick(ii++) + b; });
+    return out;
+  }
+
   function newUid() {
     counter += 1;
     return tag + "-" + counter + "-" + Date.now();
@@ -333,7 +508,7 @@
     function pasteImage() {
       if (!file) return false;
       if (file.size > MAX_IMAGE_BYTES) {
-        say("이미지가 너무 큽니다 (" + Math.round(file.size / 1048576) + "MB). 12MB 이하로 잘라서 붙여넣어 주세요.", "err");
+        say("이미지가 너무 큽니다 (" + Math.round(file.size / 1048576) + "MB). 40MB 이하로 잘라서 붙여넣어 주세요.", "err");
         return true;
       }
       var fr = new FileReader();
@@ -371,14 +546,38 @@
         var res = null;
         try { res = extractTable(table); } catch (err3) { res = null; }
         if (res) {
-          setValue({
-            uid: newUid(), kind: "table", grid: res.grid, widths: res.widths,
-            rows: res.rows, cols: res.cols, plain: plain
-          });
-          say("📊 표 붙여넣기 완료 (" + res.rows + "행 × " + res.cols + "열)" +
-              (res.truncated ? " — 크기가 커서 일부만 가져왔습니다." : ""), "ok");
           stage.innerHTML = "";
-          resetZone();
+          var isExcel = /urn:schemas-microsoft-com:office:excel/i.test(html);
+          var hasShapes = SHAPE_RE.test(html);
+          var finishTable = function (extra) {
+            var v = {
+              uid: newUid(), kind: "table", grid: res.grid, widths: res.widths,
+              rows: res.rows, cols: res.cols, plain: plain
+            };
+            var nShapes = 0;
+            if (extra && extra.shapes && extra.shapes.length) {
+              v.shapes = extra.shapes; v.xw = extra.xw; v.xh = extra.xh;
+              nShapes = extra.shapes.length;
+            }
+            if (extra && extra.snap) { v.snap = extra.snap; v.snapW = extra.snapW; v.snapH = extra.snapH; }
+            var rawNote = "";
+            if (isExcel && !res.truncated) {
+              var raw = prepareRaw(html, v.shapes);
+              if (raw.length <= MAX_RAW_CHARS) v.raw = raw;
+              else rawNote = " (원본이 너무 커서 서식 표로만 저장)";
+            }
+            setValue(v);
+            say("📊 표 붙여넣기 완료 (" + res.rows + "행 × " + res.cols + "열" +
+                (nShapes ? ", 도형 " + nShapes + "개" : "") + ")" +
+                (res.truncated ? " — 크기가 커서 일부만 가져왔습니다." : "") + rawNote, "ok");
+            resetZone();
+          };
+          if (hasShapes && file && file.size <= MAX_IMAGE_BYTES) {
+            say("📊 표와 도형(화살표 등)을 읽는 중…", "");
+            withShapes(html, res, file, finishTable);
+          } else {
+            finishTable(null);
+          }
           return;
         }
       }

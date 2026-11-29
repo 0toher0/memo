@@ -6,6 +6,7 @@ import memo_attach  # ⬅️ 추가된 부분 (1) — 첨부 모듈
 
 # --- 설정 ---
 DATA_FILE = Path("memos.json")
+MAX_CHARS = 500_000  # 메모 본문 최대 글자 수 (50만 자)
 
 st.set_page_config(page_title="나의 메모장", layout="wide")
 
@@ -105,7 +106,8 @@ memo_text = st.text_area(
     label="내용",
     value=current_text,
     height=400,
-    placeholder="여기에 메모를 작성하세요. (최대 50,000자)",
+    max_chars=MAX_CHARS,
+    placeholder=f"여기에 메모를 작성하세요. (최대 {MAX_CHARS:,}자)",
     key=f"editor_{st.session_state.current}",
     label_visibility="collapsed",
 )
@@ -139,7 +141,7 @@ with col2:
     )
 with col3:
     st.caption(
-        f"글자 수: {len(memo_text):,} / 50,000  |  "
+        f"글자 수: {len(memo_text):,} / {MAX_CHARS:,}  |  "
         f"전체 메모 개수: {len(st.session_state.memos)}개  |  "
         f"첨부: {memo_attach.attachment_count(st.session_state.current)}개  |  "
         f"✅ 자동 저장됨"

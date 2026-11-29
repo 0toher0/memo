@@ -42,6 +42,8 @@ from ._render import (  # noqa: F401
     TABLE_CSS,
     apply_values,
     block_to_html,
+    has_shapes,
+    table_to_copy_html,
     memo_to_html,
     memo_to_markdown,
     table_to_csv_bytes,
@@ -89,8 +91,10 @@ __all__ = [
     "table_to_csv_bytes",
     "table_to_tsv",
     "table_to_xlsx_bytes",
+    "table_to_copy_html",
+    "has_shapes",
     "db_path",
     "files_dir",
 ]
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
