@@ -1,11 +1,13 @@
-# memo — 엑셀 표 / 캡쳐 이미지 붙여넣기 메모장
+# 투자 노트 · 메모 — 가치투자 종목 노트 + 엑셀 표 / 캡쳐 붙여넣기 메모장
 
 Streamlit 메모장에 **엑셀 표를 서식 그대로 붙여넣는 기능**과 **화면 캡쳐 이미지 붙여넣기**를 더한 버전입니다.
 
 ## 이 폴더에 들어있는 것
 
 ```
-app.py                     기존 메모장 + 첨부 기능이 붙은 버전
+app.py                     비밀번호 + 페이지 나누기(📒 종목 노트 / 📝 메모)
+invest/                    저장소(Supabase/SQLite)·DART·시세·지표
+views/                     notes_page.py(종목 노트) · memo_page.py(메모)
 memo_attach/               ⬅️ 붙이기만 하면 되는 모듈 (이 폴더 통째로 복사)
   __init__.py              공개 API
   _store.py                SQLite + 이미지 파일 저장
@@ -120,6 +122,43 @@ Community Cloud 는 앱이 재배포되거나 잠자기에서 깨어나면 **디
 2. **중요한 메모는 그때그때 `⬇️ HTML로 내보내기`** 로 내려받아 보관
 3. 영구 보관이 꼭 필요하면 Google Drive 나 외부 DB 연동으로 바꾸기 (원하시면 그 버전도 만들어 드립니다)
 
+## 📒 종목 노트 (가치투자 노트)
+
+앱 왼쪽 메뉴 **📒 종목 노트 / 📝 메모** 두 페이지.
+
+- **종목 추가**: 종목명·코드로 DART 상장사 검색 → 노트 만들기 (만든 날 주가 기록)
+- **📊 지표**: 현재가 기준 PER·PBR·ROE·영업이익률·부채비율·시가총액 + DART 사업보고서 최대 6년 표·차트 (연결/별도)
+- **🧭 투자 논리**: 상태(관심/보유/매도 완료/제외), 왜 이 회사인가, 무엇이 틀리면 파는가, 내 적정가, 매수 검토가, 다음 점검일, 태그
+  — 현재가가 매수 검토가 이하이면 알림, 점검일이 지나면 ⏰ 표시
+- **🗒️ 점검 기록**: 날짜·당시 주가와 함께 쌓이는 기록
+- **📰 최근 공시**: DART 최근 90일 (원문 링크)
+- **📎 첨부**: 메모와 같은 엑셀 표·캡쳐 붙여넣기
+- 코드: `invest/`(store·dart·price·metrics), `views/`(notes_page·memo_page). DART 계정 규칙은 stock-analyzer `src/lib/dart.ts` 이식
+
+### 설정 (Streamlit Cloud 앱 Settings → Secrets)
+
+```toml
+APP_PASSWORD = "..."
+DART_API_KEY = "..."          # https://opendart.fss.or.kr 인증키
+SUPABASE_URL = "https://xxxx.supabase.co"
+SUPABASE_KEY = "..."          # Supabase 의 secret 키(또는 예전 service_role 키) — 서버에서만 쓰임
+```
+
+Supabase 가 없으면 로컬 SQLite(`memo_data/store.db`)에 저장합니다 — Cloud 에서는 재배포 때 사라집니다.
+Supabase 표는 SQL Editor 에서 한 번만 만듭니다:
+
+```sql
+create table if not exists kv (
+  ns text not null, k text not null, v jsonb not null,
+  updated_at timestamptz not null default now(),
+  primary key (ns, k)
+);
+alter table kv enable row level security;  -- 정책 없음: 공개 키로는 못 읽고, 서버의 secret 키로만 읽고 쓴다
+```
+
+메모 본문도 같은 저장소(`ns='memo'`)에 들어갑니다. 저장소가 비어 있으면 예전 `memos.json`을 한 번 옮겨 옵니다.
+엑셀 표·캡쳐 **첨부 파일은 아직 앱 서버 디스크**(`memo_data/`, `static/memo_files/`)에 있습니다(2단계에서 옮길 예정).
+
 ## 접속 비밀번호
 
 앱을 열면 먼저 비밀번호를 묻습니다(브라우저 탭을 닫거나 새로고침하면 다시 묻습니다).
@@ -143,5 +182,5 @@ streamlit run app.py
 - 붙여넣기는 **크롬 / 엣지** 에서 가장 잘 동작합니다.
 - 붙여넣기 상자를 **클릭해서 커서를 둔 뒤** Ctrl+V 하세요.
 - 표는 2,000행 × 200열, 이미지는 40MB, 엑셀 원본 HTML은 40MB 까지 받습니다 (`memo_attach/_paste/index.html` 상단에서 조절 가능).
-- 메모 본문은 50만 자까지 씁니다 (`app.py`의 `MAX_CHARS`).
+- 메모 본문은 50만 자까지 씁니다 (`views/memo_page.py`의 `MAX_CHARS`).
 - 도형은 엑셀이 복사할 때 함께 넣어주는 '범위 그림'에서 잘라 쓰므로, 표를 **이미지로** 모드가 아닌 기본 모드로 붙여넣으세요.

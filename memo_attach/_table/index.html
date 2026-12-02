@@ -63,8 +63,10 @@
   // 큰 표·그림은 Python이 파일 주소(app/static/...)만 넘겨준다 → 처음 한 번만 내려받는다
   var BASE = (function () {
     var u = "";
-    try { u = new URLSearchParams(location.search).get("streamlitUrl") || ""; } catch (e) {}
-    if (!u) u = location.href.split("/component/")[0] + "/";
+    // 컴포넌트 주소(<앱 루트>/component/...)에서 앱 루트를 얻는다. streamlitUrl 은 여러 페이지 앱에서
+    // 현재 페이지 경로(/memo 등)까지 붙어 와서 app/static 주소가 틀어진다 → 그건 마지막 수단으로만.
+    if (location.href.indexOf("/component/") >= 0) u = location.href.split("/component/")[0] + "/";
+    else try { u = new URLSearchParams(location.search).get("streamlitUrl") || ""; } catch (e) {}
     return u.charAt(u.length - 1) === "/" ? u : u + "/";
   })();
   var cache = Object.create(null);   // 주소 -> {p: Promise, v: 값}
