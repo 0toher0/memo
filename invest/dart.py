@@ -228,5 +228,13 @@ def disclosures(corp_code: str, days: int = 90) -> List[Dict[str, str]]:
 
     end = date.today()
     begin = end - timedelta(days=days)
-    return _json("list", corp_code=corp_code, bgn_de=begin.strftime("%Y%m%d"), end_de=end.strftime("%Y%m%d"),
-                 page_count="100").get("list") or []
+    out: List[Dict[str, str]] = []
+    page = 1
+    while page <= 10:  # 1년치 대형주도 수백 건 — 100건씩 최대 1,000건
+        j = _json("list", corp_code=corp_code, bgn_de=begin.strftime("%Y%m%d"), end_de=end.strftime("%Y%m%d"),
+                  page_no=str(page), page_count="100")
+        out += j.get("list") or []
+        if page >= int(j.get("total_page") or 1):
+            break
+        page += 1
+    return out
